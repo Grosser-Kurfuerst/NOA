@@ -1,6 +1,6 @@
 # NOA 总体技术路线与分阶段推进规划
 
-> **文档状态**：方案规划阶段（Phase 0）。文中出现的性能指标与验收阈值为设计目标，实际基准数据将在 Phase 1 真机压测完成后单独记录。
+> **文档状态**：Phase 0 协议契约（[`protocol.md`](protocol.md)）已冻结，待进入 Phase 1a-1 实现。文中出现的性能指标与验收阈值为设计目标，实际基准数据将在 Phase 1 真机压测完成后单独记录。
 
 ---
 
@@ -124,8 +124,8 @@
   - **Zone 3 `[追加 · Append-Only 历史窗]`**：近期原始对话流与常规拉取块，超阈值按整块 Chunk 归档（借鉴 Mastra Chunked Compaction），杜绝逐条滑窗击穿缓存；
   - **Zone 4 `[瞬态 · 每轮动态末梢]`**：前置检索的高置信短 `fact`（<256 Token 直接现场 Prefill）、RAG L1、当前时间，以及单轮瞬时 Artifact 展开。
 - **面向 `yuuka` 真实约束的断点协议**：
-  - 由于 `yuuka` 的 Qwen 聊天模板只允许 `messages[0]` 为 `system`，Zone 1 与 Zone 2 通过 `messages[0]` 的多段 `content parts` 拆分；
-  - 缓存断点统一按 **`(msg_index, part_index)`** 声明（支持 `pin` 与 `persist` 标记），由 `yuuka` 在自身 `RenderChat()` 渲染时记录精确 `token_offset`，使 `NOA` 与模型 Tokenizer 彻底解耦。
+  - 核对目标 GGUF（Qwen3.5-4B 与 Qwen3.6-35B-A3B）原生 `tokenizer.chat_template` 可知，工具表输出在 `system` 正文之前，且单 `system` 位于 `messages[0]`；因此 Zone 1（`tools` + 系统提示与 L0 目录，使用 `messages[0].content[0]` 并带显式尾部分隔符）与 Zone 2（固定标题 + 工作区规则，使用 `messages[0].content[1]`）天然保持顺序一致；
+  - 缓存断点统一按 `msg_index` 声明（仅对 `messages[0]` 开放受限的 `part_index: 0` 用于 Zone 1 边界，且连续 `tool` 消息组仅允许在组尾打断点），`yuuka` 始终单次整串分词并做精确字节→排他 `token_offset` 映射（边界落进合并 Token 内则显式拒绝），使 `NOA` 与模型 Tokenizer 彻底解耦。
 - **Phase 1 `pi` Extension 适配边界**：不 fork 修改 `pi` 内核，通过薄 TypeScript 扩展挂载官方钩子：
   - `before_agent_start`：剥离动态系统提示词（如时间）至 Zone 4，防污染 Zone 1；
   - `context`：调用 `NOA` 编译器输出四区视图；
@@ -139,10 +139,10 @@
 
 1. **阶段 A（Phase 1，纯 Go，零 HIP Kernel 改动）**：
    - **OpenAI 工具协议补齐**：补齐 `yuuka-server` 对 `tools`、`tool_choice`、`messages` 中 `tool_calls` / `role: "tool"` 的支持，渲染 Qwen 工具模板并解析 `<tool_call>`（含 SSE 流式），同时补齐 SSE 末包的 `usage` 与 `yuuka` 缓存耗时观测块。
-   - **显式多断点快照与同轮 Decode 锚点**：`PrefillOnce` 在经过每个 `(msg_index, part_index)` 对应的 `token_offset` 时截断步长并顺手调用 `seq.Snapshot()` 存入前缀池；对于非 `preserve_thinking` 模板跨用户轮会剥除历史 `<think>` 的特性，`cache_decode_end` 重点服务于**同用户轮内的多步工具调用**，跨轮复用由 Zone 1/2/3 断点锚点保证。
-   - **混合 Radix 前缀池与 Pin 保护**：参考 SGLang `UnifiedRadixCache`，扩大容量吃满 120 GiB 统一内存，严守三条不变量（`match_prefix` 回退对齐到 KV 与 GDN 快照均有效的最深节点；命中共享 GDN 状态即 `fork` 写时拷贝到私有槽位；回收时协同清理不可恢复的孤儿 KV），支持 `Pin` 钉住 Zone 1/2 热锚点；沿用现有 Post-RoPE Paged KV，不提前改 Pre-RoPE。
-   - **Zone 1/2 热快照 SSD 落盘（Phase 1 末期增量）**：吸收 `Agent Memory Below the Prompt`（`arXiv:2603.04428`）思路，利用 `yuuka` 既有 `Snapshot()` 字节序列化能力支持 Zone 1/2 持久化落盘与重启秒启（明文始终是唯一真相源，快照仅作可重建加速层）。
-   - **Go 采样层 `LogitProcessor`**：在采样前根据 `allowed_tools` 将禁用工具名对应 Token 置为 `-Inf`。
+   - **显式多断点快照与 EOS 前 Decode 终态锚点**：`PrefillOnce` 在经过每个合法断点 `token_offset` 时截断步长，执行**保留活跃页表的非破坏性快照**（整页 `Retain` + 非对齐尾页 CoW 拷贝 + 配对 GDN/Conv `Snapshot()`，中间断点不计算也不保存 `logits`）；`cache_decode_end` 严格保存自然 EOS 之前已送入模型执行的真实序列状态，下一轮自然从该偏移补算 `<|im_end|>\n` 与工具结果。
+   - **混合前缀池与 Pin 保护**：先基于 `yuuka` 现有平铺 `PrefixCache` 扩展多断点、Pin 普通 LRU 保护（活跃请求缺页且普通缓存耗尽时允许降级回收）与严格查找规则（等长命中必须有有效 `logits`，绝不对无 `logits` 混合快照回退 1 Token），吃满 120 GiB 统一内存；沿用现有 Post-RoPE Paged KV，不把 Radix 树作为 1a 正确性前提。
+   - **Zone 1/2 热快照 SSD 落盘（Phase 1b 增量）**：吸收 `Agent Memory Below the Prompt`（`arXiv:2603.04428`）思路，在现有仅导出循环状态的 `Snapshot()` 基础上补齐 KV 页导入导出与版本哈希校验，实现重启秒启（明文始终是唯一真相源，快照仅作可重建加速层）。
+   - **Go 采样层 `LogitProcessor`**：与工具调用解析共享同一每请求状态机，按候选 Token 解码全字节约束工具名，且采样前保留原始 `logits` 防止缓存污染、全 `-Inf` 时 greedy 与随机采样双路径均显式报错。
 2. **阶段 B（Phase 2 先 CPU 验证 → Phase 3A 按需 HIP 落地）：`AKV × HYPIC` 混合架构缓存工程**：
    - **技术组合**：控制面采用 `AKV`（`arXiv:2610.28577`）无状态声明式滚动 `drop` 策略；数据面采用 `HYPIC`（`arXiv:2607.01299`，向下兼容 `EPIC`）——75% GDN 层离线 Chunkwise 预编译段转移二元组 $(T_C, S_{C|0})$ 并做 $O(1)$ 合成（衔接 `Conv1d` 边界），25% 注意力层引入 Pre-RoPE/$\Delta$-RoPE 与页对齐 Seam Window（默认 8–16 Token）。
    - **硬性护栏**：
@@ -183,7 +183,7 @@ noa/
 | 阶段 | 涉及仓库与范围 | 预估新增/改动规模 |
 | --- | --- | --- |
 | **Phase 0** | `noa` 文档契约与最小模块骨架 | ~100–200 LOC（文档为主） |
-| **Phase 1（1a + 1b）** | `yuuka` 纯 Go 4 项改造（含 1b 快照落盘）<br>`noa` 轻核（Go 核心 + TS `pi` Extension + 压测套件） | `yuuka`: **800–1,300 LOC**（0 HIP）<br>`noa`: **900–1,500 LOC**（Go 500–800 + TS 200–400 + Bench 200–300） |
+| **Phase 1（1a + 1b）** | `yuuka` 纯 Go 改造（1a 模板/工具/遮罩/多断点平铺池 + 1b KV 页与循环状态落盘）<br>`noa` 轻核（Go 核心 + TS `pi` Extension + 压测套件） | `yuuka`: **暂估 800–1,300+ LOC**（0 HIP，低置信初估：强制 `tool_choice` 范围与 1b KV 页序列化为主要变量，Phase 0 冻结后按模块细估）<br>`noa`: **900–1,500 LOC**（Go 500–800 + TS 200–400 + Bench 200–300） |
 | **Phase 2** | `yuuka` 纯 Go CPU Reference 离线验证 `AKV × HYPIC` | **400–700 LOC**（0 HIP） |
 | **Phase 3A**（条件触发） | `yuuka` `HYPIC` HIP 内核 + Pre-RoPE/Seam Window + 可选 `DARIC`/QSA | **2,000–3,000 LOC**（含 HIP） |
 | **Phase 3B** | `noa` 三档完整接入 + `ContextSource`（桥接开源或原生 Go 三表） | 开源桥接 **500–800 LOC** / 原生三表 **1,800–2,500 LOC** |
@@ -197,44 +197,36 @@ noa/
 
 - **实现需求**：定死 `NOA ↔ yuuka` 跨仓库接口规范，搭好 `noa` 仓库基础骨架与文档索引。
 - **具体改动点**：
-  - `noa/docs/protocol.md`：精确定义 OpenAI `tools` 子集、`yuuka_cache`（`(msg_index, part_index)` 断点、`pin`、`persist`、`cache_decode_end`、`allowed_tools`）、SSE 末包 `usage`/`yuuka` 观测块、错误码与普通后端剥离规则；
+  - `noa/docs/protocol.md`：精确定义 OpenAI `tools` 子集、`yuuka_cache`（受限 `part_index` 断点、`pin`、`persist`、`cache_decode_end`、`allowed_tools`）、SSE 末包 `usage`/`yuuka` 观测块、错误码、普通后端安全降级规则，以及完整双工具往返与错误响应示例；
   - `noa/`：初始化 `go.mod`、`.gitignore` 与最小包骨架。
 - **验收条件**：
-  1. 协议字段完整覆盖 `pi` 工具调用、四区断点和逐轮观测需求，与 `yuuka` 的 `DisallowUnknownFields` 校验规则完全一致；
-  2. 明确无 `yuuka_cache` 字段时的零行为变化兼容性，以及对接普通 OpenAI/`llama.cpp` 的字段剥离规则。
+  1. 两仓仅凭 `docs/protocol.md` 与双工具往返示例即可独立写出一致的请求、原生渲染顺序、排他 `token_offset` 断点、工具策略与 SSE 事件序列；
+  2. 明确无 `yuuka_cache` 字段时的零行为变化兼容性，以及对接普通 OpenAI/`llama.cpp` 的安全降级边界（不静默放宽 `allowed_tools`）。
 
 ---
 
 ### Phase 1：基线闭环与真实轨迹录制（分 1a / 1b 两小步）
 
-#### Phase 1a：纯内存混合前缀池 + `NOA` 轻核 + 薄 `pi` Extension 联调压测
-- **实现需求**：零 HIP 改动跑通 `pi → NOA → yuuka` 多轮真实编码任务闭环，拿到对比 `llama.cpp` 的真实 TTFT 与命中率基线，并录制 10–20 条长程多轮工具轨迹。
+#### Phase 1a：纯内存多断点混合缓存 + `NOA` 轻核 + 薄 `pi` Extension 联调压测（拆为 1a-1 与 1a-2 顺次验收）
+- **实现需求**：零 HIP 改动跑通 `pi → NOA → yuuka` 多轮真实编码任务闭环，拿到对比 `llama.cpp` 的真实 TTFT 与缓存命中率基线，并录制 10–20 条长程多轮工具轨迹。
 - **具体改动点**：
-  - **`yuuka` 侧**：
-    1. `tokenizer/chat.go` + `cmd/yuuka-server/main.go`：补齐 OpenAI `tools` / `tool_choice` / `tool` 角色消息、`<tool_call>` 解析（含 SSE）、多段 `content parts` 偏移追踪与 SSE 观测指标回传；
-    2. `serving/task.go` + `serving/manager.go`：支持按断点 `token_offset` 切分 Chunked Prefill 并触发 `Snapshot()`，以及同轮工具调用场景的 Decode 终态锚点；
-    3. `memory/prefix.go`：升级为支持多断点、Zone 1/2 `Pin` 保护、扩大默认容量（适配 120 GiB UMA）与防孤儿回收的混合前缀池；
-    4. `engine/sampling.go`：增加 `LogitProcessor` 钩子并接入 `allowed_tools` 工具名遮罩。
-  - **`noa` 侧**：
-    1. `internal/protocol/`：实现协议结构体与普通后端降级剥离；
-    2. `internal/source/`：定义 `ContextSource` 接口并实现零外部依赖本地文件/内存夹具；
-    3. `internal/compiler/`：实现四区静动编译器、超长输出句柄化、单轮瞬时展开落 Zone 4、Zone 3 分块归档；
-    4. `internal/gateway/`：实现代理服务与逐轮 TTFT/命中率日志统计；
-    5. `adapters/pi-extension/`：实现 ~200–400 行薄 TypeScript 扩展对接 5 个官方 Hook；
-    6. `bench/`：实现多轮轨迹录制与 `yuuka` / `llama.cpp` 同轨迹回放对比脚本。
+  - **1a-1（模板、工具调用、遮罩与 `pi` 联通）**：
+    - `yuuka`：`tokenizer/chat.go` + `cmd/yuuka-server/main.go` + `engine/sampling.go` 补齐原生顺序 `tools` 渲染（仅开放 `tool_choice: "auto"` / `"none"`，`"required"` 与指定单函数返回 `400 unsupported_parameter`）、修正 35B `preserve_thinking` 默认 `false` 口径、仅认规范控制 token `<tool_call>` 的往返解析与完整调用缓冲 SSE、单次整串编码字节→排他 `token_offset` 映射、共享状态机 `LogitProcessor`（保留原始 `logits`、双路径全 `-Inf` 报错）及 `reasoning_content` 回传；
+    - `noa`：`internal/protocol/`、`internal/gateway/` 与 `adapters/pi-extension/`（固定 `supportsStore: false` / `supportsReasoningEffort: false` 与显式 thinking 映射；工具循环中途避免用普通 `user` 消息挂载 Zone 4）。
+  - **1a-2（多断点非破坏性混合缓存、四区编译与 A/B 压测）**：
+    - `yuuka`：`serving/task.go` + `serving/manager.go` + `memory/prefix.go` 实现非破坏性多断点快照、严格等长 `logits` 查找规则、EOS 前真实终态缓存、`Pin` 保护与 `skipped_covered` 观测；
+    - `noa`：`internal/source/`（零依赖本地夹具）、`internal/compiler/`（四区编排与产物外置）及 `bench/`（轨迹录制与同消息/同策略跨后端对比，分别记录引擎 `ttft_ms` 与客户端首个非空增量耗时）。
 - **验收条件**：
-  1. `qwen35` 4B 上，多断点缓存恢复与无缓存全量 Prefill 在 CPU/GPU oracle 上达到数值与行为等价；
-  2. `LogitProcessor` 切换 `allowed_tools` 正确屏蔽禁用工具，且 Zone 1 前缀命中率保持 100%；
-  3. `qwen35moe` 35B-A3B 接 `pi` 执行连续多轮真实任务时，Zone 1–3 混合前缀命中率 **≥85%**，平均 TTFT 相比无缓存下降 **≥60%**；
-  4. 产出对比常规 `llama.cpp` 的实测基准、Zone 3 归档与 Zone 4 动态块真实耗时拆解，以及 **10–20 条真实多轮录制轨迹**。
+  1. **1a-1 放行**：两份目标 GGUF 通过字节及 Token golden（覆盖 Zone 2 改写不伤 Zone 1、连续工具结果合并、参数对象往返、共享名称前缀、替代切分、全遮罩、截断），且本机 `pi` 经 SSE 收到工具调用并成功发起下一轮续写；
+  2. **1a-2 放行**：`qwen35` 4B 上同后端冷算与恢复逐 Token logits 等价（覆盖等长无 `logits` 回退、非对齐尾页双分叉、EOS 前锚点、`skipped_covered`、Pin 满池），并在 `qwen35moe` 35B-A3B 跑通真实多轮任务，产出 10–20 条录制轨迹与对比 `llama.cpp` 的冷/暖态拆解数据（**待测设计目标**：Zone 1–3 命中率 ≥85%、平均 TTFT 降 ≥60%）。
 
 #### Phase 1b（小增量）：Zone 1/2 热快照本地 SSD 持久化
-- **实现需求**：基于 Phase 1a 已验证的混合前缀池，增量支持 `persist: true` 断点的本地磁盘序列化与启动热加载，实现服务重启或切换工作区免 Prefill 秒启。
+- **实现需求**：基于 Phase 1a 已验证的混合前缀池，增量支持 `persist: true` 断点的本地磁盘持久化与启动热加载，实现服务重启或切换工作区免 Prefill 秒启。
 - **具体改动点**：
-  - `yuuka/memory/`：基于现有 `Snapshot()` 字节流与 KV 页数据实现带模型哈希/KV 格式版本校验的落盘读写；启动加载校验失败时显式跳过并回退现场 Prefill。
+  - `yuuka/memory/` + `engine/`：在现有仅导出循环状态的 `Snapshot()` 基础上，单独设计并实现 **KV 页导入导出 + 循环状态打包 + 模型/KV 格式版本校验**；区分“能力未启用”与“写盘失败”的观测语义，失败或版本不匹配时显式跳过并回退明文 Prefill。
 - **验收条件**：
-  1. 重启 `yuuka-server` 后，带有相同模型标识与 Zone 1/2 内容的首次请求直接命中落盘热快照，与冷启动全量 Prefill 数值一致；
-  2. 模型权重、KV 格式或模板变更时，版本哈希校验准确失效旧快照，不产生静默错算。
+  1. 重启 `yuuka-server` 后，命中落盘快照与冷启动全量 Prefill 逐 Token 等价；
+  2. 模型权重、KV 格式不匹配或写盘失败均可观测，且请求仍从明文 Prompt 正常完成生成。
 
 ---
 
