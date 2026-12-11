@@ -1,0 +1,30 @@
+# go
+/bin/
+/noa
+*.test
+*.out
+coverage.txt
+
+# adapters (TypeScript / Node)
+adapters/pi-extension/node_modules/
+adapters/pi-extension/dist/
+*.tsbuildinfo
+
+# 本地运行、缓存与压测产物
+/data/
+/bench/results/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.local
+
+# 编辑器与环境
+.idea/
+.vscode/
+*.swp
+.DS_Store
+.direnv/
+result
+result-*
