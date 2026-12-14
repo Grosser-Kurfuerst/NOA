@@ -1,0 +1,1649 @@
+"""R0-B 四组执行器、指标统计、自检与三批实验编排（smoke / matrix / distance）。
+
+四组定义：
+    A = KV_exact + S_exact      B = KV_drop + S_exact
+    C = KV_exact + S_old        D = KV_drop + S_old
+循环状态成对恢复 GDN 矩阵与 Conv 历史；问题续写固定 tokenwise。
+"""
+from __future__ import annotations
+
+import json
+import math
+import statistics
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import torch
+
+from splitprefill.cache import CacheSnapshot
+from splitprefill.config import ModelConfig
+
+from . import cases as Bcases
+from . import edit as Bedit
+from . import runtime as R
+from . import util as U
+
+GROUPS = ("A", "B", "C", "D")
+RECOVERY_TOL = 1e-4
+TAU_KL_FLOOR = 1e-7
+TAU_H_FLOOR = 1e-7
+DEN_FLOOR = 1e-6
+WINDOW_WS = (64, 256)
+WINDOW_TASKS = 10
+WINDOW_P_LEN = 512
+WINDOW_DELTA = 256
+DEFAULT_AVAILABLE_HOURS = 40.0
+DEFAULT_RESERVED_HOURS = {"smoke_b1": 2.0, "real_trajectories_c": 12.0}
+
+GROUP_COLUMNS = [
+    "case_id",
+    "task_id",
+    "group",
+    "preferred_token_id",
+    "top1_match",
+    "top1_mismatch",
+    "kl",
+    "question_start_position",
+    "elapsed_s",
+    "restore_s",
+    "probe_s",
+    "kind",
+    "delta",
+    "d",
+    "position",
+]
+PAIRED_COLUMNS = [
+    "task_id",
+    "case_id",
+    "kind",
+    "delta",
+    "position",
+    "d",
+    "evidence",
+    "gold",
+    "stale",
+    "kl_A",
+    "kl_B",
+    "kl_C",
+    "kl_D",
+    "top1_A",
+    "top1_B",
+    "top1_C",
+    "top1_D",
+    "preferred_token_A",
+    "preferred_token_B",
+    "preferred_token_C",
+    "preferred_token_D",
+    "kv_increment",
+    "rec_increment",
+    "joint_increment",
+    "interaction",
+]
+WINDOW_COLUMNS = [
+    "case_id",
+    "task_id",
+    "kind",
+    "delta",
+    "d",
+    "position",
+    "w",
+    "kl",
+    "top1_mismatch",
+    "preferred_token_id",
+    "elapsed_s",
+]
+STATE_COLUMNS = [
+    "case_id",
+    "task_id",
+    "kind",
+    "distance",
+    "channel",
+    "layer",
+    "head",
+    "num",
+    "den",
+    "rel",
+]
+
+
+class PreflightError(RuntimeError):
+    pass
+
+
+# --------------------------------------------------------------------------- A 阶段前置校验
+def _read_timing_rows(run: Path) -> List[Dict[str, Any]]:
+    rows = []
+    with open(run / "a" / "timing.csv", "r", encoding="utf-8") as f:
+        for row in U_csv_reader(f):
+            parsed: Dict[str, Any] = dict(row)
+            for key in (
+                "history_len",
+                "question_len",
+                "continued_len",
+                "generated_tokens",
+                "repeats",
+            ):
+                parsed[key] = int(row[key])
+            for key in (
+                "prefill_s",
+                "snapshot_s",
+                "restore_s",
+                "continue_s",
+                "generate_s",
+                "chunked_probe_s",
+                "peak_mem_mb",
+            ):
+                parsed[key] = float(row[key]) if row[key] not in ("", "None") else None
+            rows.append(parsed)
+    return rows
+
+
+def U_csv_reader(f):
+    import csv
+
+    return csv.DictReader(f)
+
+
+def preflight_a(run: Path, research_root: Path) -> Dict[str, Any]:
+    """核对 A 的配置、版本、feed、源码哈希与状态；不匹配立即中止。"""
+    a_dir = run / "a"
+    for name in ("status.json", "manifest.json", "checks.json", "timing.csv", "config.yaml"):
+        if not (a_dir / name).exists():
+            raise PreflightError(f"缺少 A 阶段产物：a/{name}")
+    a_status = U.read_json(a_dir / "status.json")
+    if a_status.get("status") != "pass":
+        raise PreflightError(f"A 阶段状态不是 pass：{a_status.get('status')}")
+    manifest = U.read_json(a_dir / "manifest.json")
+    checks = U.read_json(a_dir / "checks.json")
+    if not checks.get("pass"):
+        raise PreflightError("A 阶段 checks.json 未通过")
+
+    cfg_path = a_dir / "config.yaml"
+    cfg_sha = U.sha256_file(cfg_path)
+    if cfg_sha != manifest["config"]["sha256"]:
+        raise PreflightError("a/config.yaml 与 manifest 的配置哈希不一致")
+    local_cfg = research_root / "configs" / "4b.yaml"
+    if not local_cfg.exists() or U.sha256_file(local_cfg) != cfg_sha:
+        raise PreflightError("configs/4b.yaml 与 A 阶段配置不一致（配置已变化，需重跑 A）")
+    cfg = ModelConfig.load(cfg_path)
+    if cfg.query_feed != "tokenwise":
+        raise PreflightError(f"A 阶段 feed 不是 tokenwise：{cfg.query_feed}")
+    if manifest["config"]["query_feed"] != cfg.query_feed:
+        raise PreflightError("manifest 记录的 feed 与配置不一致")
+
+    # 已通过 A 验证的共享文件不得变化
+    shared_recorded = manifest.get("shared_source_sha256", {})
+    changed = []
+    for rel, recorded in shared_recorded.items():
+        path = research_root / rel
+        if not path.exists() or U.sha256_file(path) != recorded:
+            changed.append(rel)
+    if changed:
+        raise PreflightError(f"共享源码/配置已变化，需重跑 A 阶段自检：{changed}")
+
+    env = U.env_info()
+    for key in ("torch", "torch_hip", "transformers"):
+        if manifest["env"].get(key) != env.get(key):
+            raise PreflightError(
+                f"依赖版本不一致 {key}: 当前 {env.get(key)} != manifest {manifest['env'].get(key)}"
+            )
+    if not Path(cfg.hf_id).is_dir():
+        raise PreflightError(f"模型目录不存在：{cfg.hf_id}")
+
+    return {
+        "a_status": a_status,
+        "manifest": manifest,
+        "checks": checks,
+        "timing_rows": _read_timing_rows(run),
+        "config_path": str(cfg_path),
+        "config": cfg,
+        "question_len_a": int(checks["timing"]["question_len"]),
+    }
+
+
+def require_pass(run: Path, rel_dir: str, what: str) -> Dict[str, Any]:
+    path = run / rel_dir / "status.json"
+    if not path.exists():
+        raise PreflightError(f"{what} 未完成：缺少 {path}")
+    status = U.read_json(path)
+    if status.get("status") != "pass":
+        raise PreflightError(f"{what} 状态不是 pass：{status.get('status')}")
+    return status
+
+
+def _refuse_existing(batch_dir: Path, names: Sequence[str]) -> None:
+    existing = [n for n in names if (batch_dir / n).exists()]
+    if existing:
+        raise PreflightError(f"输出目录已有同名结果，拒绝混写：{batch_dir} -> {existing}")
+
+
+# --------------------------------------------------------------------------- 快照差异工具
+def clone_snapshot(snap: CacheSnapshot) -> CacheSnapshot:
+    return CacheSnapshot(
+        kv={i: {"keys": e["keys"].clone(), "values": e["values"].clone()} for i, e in snap.kv.items()},
+        rec={
+            i: {
+                "recurrent_states": None if e["recurrent_states"] is None else e["recurrent_states"].clone(),
+                "conv_states": None if e["conv_states"] is None else e["conv_states"].clone(),
+            }
+            for i, e in snap.rec.items()
+        },
+    )
+
+
+def snapshots_equal(a: CacheSnapshot, b: CacheSnapshot) -> Tuple[bool, Optional[str]]:
+    if set(a.kv) != set(b.kv) or set(a.rec) != set(b.rec):
+        return False, "层集合不一致"
+    for layer, entry in a.kv.items():
+        for name in ("keys", "values"):
+            ta, tb = entry[name], b.kv[layer][name]
+            if ta is None or tb is None or ta.shape != tb.shape or not torch.equal(ta, tb):
+                return False, f"layer {layer} {name} 变化"
+    for layer, entry in a.rec.items():
+        for name in ("recurrent_states", "conv_states"):
+            ta, tb = entry[name], b.rec[layer][name]
+            if ta is None and tb is None:
+                continue
+            if ta is None or tb is None or ta.shape != tb.shape or not torch.equal(ta, tb):
+                return False, f"layer {layer} {name} 变化"
+    return True, None
+
+
+# --------------------------------------------------------------------------- 四组执行
+def group_channels(group: str, old: CacheSnapshot, drop: CacheSnapshot, exact: CacheSnapshot):
+    """A=KV_exact+S_exact, B=KV_drop+S_exact, C=KV_exact+S_old, D=KV_drop+S_old。"""
+    if group == "A":
+        return exact, exact
+    if group == "B":
+        return drop, exact
+    if group == "C":
+        return exact, old
+    if group == "D":
+        return drop, old
+    raise ValueError(f"未知组别：{group!r}")
+
+
+@torch.inference_mode()
+def head_state_stats(old: CacheSnapshot, exact: CacheSnapshot, info: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """逐层、逐 GDN 头与 Conv 状态相对偏差（FP32，保存分子/分母/相对值）。"""
+    rec_layers = list(info["recurrent_layers"])
+    if len(rec_layers) != 24:
+        raise RuntimeError(f"GDN 层数 {len(rec_layers)} != 24")
+    rows: List[Dict[str, Any]] = []
+    for layer in rec_layers:
+        r_old = old.rec[layer]["recurrent_states"]
+        r_exact = exact.rec[layer]["recurrent_states"]
+        if r_old is None or r_exact is None:
+            raise RuntimeError(f"layer {layer}: GDN 状态缺失")
+        if r_old.ndim != 4 or r_old.shape[1] != 32:
+            raise RuntimeError(f"layer {layer}: GDN 形状 {tuple(r_old.shape)} 不含 32 个 Value 头")
+        if r_old.shape != r_exact.shape:
+            raise RuntimeError(f"layer {layer}: GDN 形状不一致 {tuple(r_old.shape)} vs {tuple(r_exact.shape)}")
+        for head in range(r_old.shape[1]):
+            rel = U.relative_frobenius(r_old[0, head], r_exact[0, head], floor=1e-8)
+            rows.append(
+                {
+                    "channel": "gdn",
+                    "layer": int(layer),
+                    "head": int(head),
+                    "num": rel["num"],
+                    "den": rel["den"],
+                    "rel": rel["rel"],
+                }
+            )
+        c_old = old.rec[layer]["conv_states"]
+        c_exact = exact.rec[layer]["conv_states"]
+        if c_old is None or c_exact is None:
+            raise RuntimeError(f"layer {layer}: Conv 状态缺失")
+        rel_c = U.relative_frobenius(c_old, c_exact, floor=1e-8)
+        rows.append(
+            {
+                "channel": "conv",
+                "layer": int(layer),
+                "head": -1,
+                "num": rel_c["num"],
+                "den": rel_c["den"],
+                "rel": rel_c["rel"],
+            }
+        )
+    return rows
+
+
+def _clone_logits(logits: torch.Tensor) -> torch.Tensor:
+    return logits.detach().clone()
+
+
+@torch.inference_mode()
+def execute_case(
+    model,
+    case: Dict[str, Any],
+    rope: R.RopeSpec,
+    info: Dict[str, Any],
+    *,
+    order: Sequence[str] = GROUPS,
+    want_state_stats: bool = False,
+    window_ws: Sequence[int] = (),
+    no_edit_live: bool = False,
+    check_snapshot_immutability: bool = True,
+) -> Dict[str, Any]:
+    """执行一例的四组独立恢复与问题探测，并（可选）收集状态偏差与窗口诊断。"""
+    case_id = case["case_id"]
+    P, X, S, Q = case["prefix_ids"], case["removed_ids"], case["suffix_ids"], case["query_ids"]
+    if P.ndim != 1 or X.ndim != 1 or S.ndim != 1 or Q.ndim != 1:
+        raise ValueError(f"{case_id}: P/X/S/Q 必须是一维 Token 序列")
+    delta = int(X.numel())
+    d = int(S.numel())
+    expected_start = int(P.numel()) + d
+    timings: Dict[str, float] = {}
+
+    old_ids = torch.cat([P, X, S])
+    edited_ids = torch.cat([P, S])
+
+    t0 = time.perf_counter()
+    old_live = R.prefill(model, old_ids)
+    t_prefill_old = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    old = R.snapshot(old_live)
+    t_snap_old = time.perf_counter() - t0
+    del old_live
+
+    t0 = time.perf_counter()
+    exact_live = R.prefill(model, edited_ids)
+    t_prefill_edit = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    exact = R.snapshot(exact_live)
+    t_snap_edit = time.perf_counter() - t0
+    no_edit_logits = None
+    if no_edit_live:
+        no_edit_logits, _ = R.probe(model, exact_live, Q, "tokenwise")
+    del exact_live
+    timings.update(
+        {
+            "prefill_old_s": t_prefill_old,
+            "snapshot_old_s": t_snap_old,
+            "prefill_edited_s": t_prefill_edit,
+            "snapshot_edited_s": t_snap_edit,
+        }
+    )
+
+    old_ref = clone_snapshot(old) if check_snapshot_immutability else None
+    exact_ref = clone_snapshot(exact) if check_snapshot_immutability else None
+
+    drop, drop_stats = Bedit.drop_kv_with_stats(
+        old,
+        int(P.numel()),
+        int(P.numel()) + delta,
+        rope=rope,
+        expected_layers=info["attention_layers"],
+    )
+    if int(drop_stats["target_len"]) != expected_start:
+        raise RuntimeError(f"{case_id}: drop 后 KV 长度 {drop_stats['target_len']} != {expected_start}")
+
+    stats_rows = head_state_stats(old, exact, info) if want_state_stats else None
+
+    logits_by_group: Dict[str, torch.Tensor] = {}
+    restore_s: Dict[str, float] = {}
+    probe_s: Dict[str, float] = {}
+    question_starts: Dict[str, int] = {}
+    for group in order:
+        kv_src, rec_src = group_channels(group, old, drop, exact)
+        t0 = time.perf_counter()
+        live = R.restore(model, kv_src, rec_src)
+        restore_s[group] = time.perf_counter() - t0
+        q_start = R.kv_length(live)
+        if q_start != expected_start:
+            raise RuntimeError(f"{case_id} 组 {group}: 问题起始位置 {q_start} != {expected_start}")
+        t0 = time.perf_counter()
+        logits, after = R.probe(model, live, Q, "tokenwise")
+        probe_s[group] = time.perf_counter() - t0
+        if R.kv_length(after) != expected_start + int(Q.numel()):
+            raise RuntimeError(f"{case_id} 组 {group}: 问题续写后 KV 长度不符")
+        if not torch.isfinite(logits).all():
+            raise RuntimeError(f"{case_id} 组 {group}: logits 含非有限值")
+        logits_by_group[group] = logits
+        question_starts[group] = q_start
+        del live, after
+
+    ref_logits = logits_by_group["A"]
+    kl = {g: U.kl_divergence(ref_logits, logits_by_group[g]) for g in GROUPS}
+    top1 = {g: U.top1_mismatch(ref_logits, logits_by_group[g]) for g in GROUPS}
+    preferred = {g: U.top1_token(logits_by_group[g]) for g in GROUPS}
+    if kl["A"] != 0.0 or top1["A"] != 0:
+        raise RuntimeError(f"{case_id}: A 组自参照 KL/Top-1 非零")
+
+    windows: List[Dict[str, Any]] = []
+    for w in window_ws:
+        if w > d:
+            raise ValueError(f"{case_id}: 窗口 {w} 超过后缀长度 {d}")
+        mod_kv = {
+            i: {"keys": e["keys"].clone(), "values": e["values"].clone()}
+            for i, e in drop.kv.items()
+        }
+        start, end = int(P.numel()), int(P.numel()) + int(w)
+        for i, e in mod_kv.items():
+            e["keys"][..., start:end, :] = exact.kv[i]["keys"][..., start:end, :]
+            e["values"][..., start:end, :] = exact.kv[i]["values"][..., start:end, :]
+        mod_snap = CacheSnapshot(kv=mod_kv, rec={})
+        t0 = time.perf_counter()
+        live = R.restore(model, mod_snap, old)
+        lg, after = R.probe(model, live, Q, "tokenwise")
+        elapsed = time.perf_counter() - t0
+        windows.append(
+            {
+                "case_id": case_id,
+                "task_id": case["task_id"],
+                "kind": case["kind"],
+                "delta": case["delta"],
+                "d": case["d"],
+                "position": case["position"],
+                "w": int(w),
+                "kl": U.kl_divergence(ref_logits, lg),
+                "top1_mismatch": U.top1_mismatch(ref_logits, lg),
+                "preferred_token_id": U.top1_token(lg),
+                "elapsed_s": elapsed,
+            }
+        )
+        del live, after, mod_snap, mod_kv
+
+    if check_snapshot_immutability:
+        ok_old, reason_old = snapshots_equal(old, old_ref)
+        ok_exact, reason_exact = snapshots_equal(exact, exact_ref)
+        if not (ok_old and ok_exact):
+            raise RuntimeError(f"{case_id}: 源快照被修改（old={reason_old}, exact={reason_exact}）")
+        del old_ref, exact_ref
+
+    no_edit = None
+    if no_edit_live:
+        no_edit = {
+            "kl_vs_A": U.kl_divergence(no_edit_logits, ref_logits),
+            "max_abs_diff": U.max_abs_diff(no_edit_logits, ref_logits),
+            "top1_mismatch": U.top1_mismatch(no_edit_logits, ref_logits),
+        }
+
+    total_s = (
+        timings["prefill_old_s"]
+        + timings["snapshot_old_s"]
+        + timings["prefill_edited_s"]
+        + timings["snapshot_edited_s"]
+        + sum(restore_s.values())
+        + sum(probe_s.values())
+    )
+    return {
+        "case_id": case_id,
+        "question_start": expected_start,
+        "logits": logits_by_group,
+        "kl": kl,
+        "top1": top1,
+        "preferred": preferred,
+        "restore_s": restore_s,
+        "probe_s": probe_s,
+        "question_starts": question_starts,
+        "timings": timings,
+        "total_s": total_s,
+        "drop_stats": drop_stats,
+        "state_stats": stats_rows,
+        "window": windows,
+        "no_edit": no_edit,
+    }
+
+
+def make_group_rows(case: Dict[str, Any], outcome: Dict[str, Any]) -> List[Dict[str, Any]]:
+    rows = []
+    for group in GROUPS:
+        rows.append(
+            {
+                "case_id": case["case_id"],
+                "task_id": case["task_id"],
+                "group": group,
+                "preferred_token_id": outcome["preferred"][group],
+                "top1_match": int(outcome["top1"][group] == 0),
+                "top1_mismatch": outcome["top1"][group],
+                "kl": outcome["kl"][group],
+                "question_start_position": outcome["question_starts"][group],
+                "elapsed_s": outcome["restore_s"][group] + outcome["probe_s"][group],
+                "restore_s": outcome["restore_s"][group],
+                "probe_s": outcome["probe_s"][group],
+                "kind": case["kind"],
+                "delta": case["delta"],
+                "d": case["d"],
+                "position": case["position"],
+            }
+        )
+    return rows
+
+
+def make_paired_row(
+    case: Dict[str, Any],
+    outcome: Dict[str, Any],
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    kl, top1 = outcome["kl"], outcome["top1"]
+    row = {
+        "task_id": case["task_id"],
+        "case_id": case["case_id"],
+        "kind": case["kind"],
+        "delta": case["delta"],
+        "position": case["position"],
+        "d": case["d"],
+        "evidence": case["source"].get("evidence", ""),
+        "gold": case["gold"],
+        "stale": "" if case["stale"] is None else case["stale"],
+        "kl_A": kl["A"],
+        "kl_B": kl["B"],
+        "kl_C": kl["C"],
+        "kl_D": kl["D"],
+        "top1_A": top1["A"],
+        "top1_B": top1["B"],
+        "top1_C": top1["C"],
+        "top1_D": top1["D"],
+        "preferred_token_A": outcome["preferred"]["A"],
+        "preferred_token_B": outcome["preferred"]["B"],
+        "preferred_token_C": outcome["preferred"]["C"],
+        "preferred_token_D": outcome["preferred"]["D"],
+        "kv_increment": kl["B"] - kl["A"],
+        "rec_increment": kl["C"] - kl["A"],
+        "joint_increment": kl["D"] - kl["A"],
+        "interaction": U.interaction_effect(kl["A"], kl["B"], kl["C"], kl["D"]),
+    }
+    if extra:
+        row.update(extra)
+    return row
+
+
+# --------------------------------------------------------------------------- 冒烟自检
+@torch.inference_mode()
+def check_empty_deletion(
+    model,
+    smoke: Sequence[Dict[str, Any]],
+    rope: R.RopeSpec,
+    info: Dict[str, Any],
+) -> Dict[str, Any]:
+    """空删除（Δ=0）：不旋转、逐位复制，四组输出一致。"""
+    rows = []
+    for case in smoke[:3]:
+        P, S, Q = case["prefix_ids"], case["suffix_ids"], case["query_ids"]
+        edited_ids = torch.cat([P, S])
+        live = R.prefill(model, edited_ids)
+        snap = R.snapshot(live)
+        del live
+        start = int(P.numel())
+        dropped, stats = Bedit.drop_kv_with_stats(
+            snap, start, start, rope=rope, expected_layers=info["attention_layers"]
+        )
+        bitwise = all(
+            torch.equal(dropped.kv[i]["keys"], snap.kv[i]["keys"])
+            and torch.equal(dropped.kv[i]["values"], snap.kv[i]["values"])
+            for i in snap.kv
+        )
+        no_rotation = stats["delta"] == 0 and stats["rotated"] is False
+        logits = {}
+        for group in GROUPS:
+            kv_src, rec_src = group_channels(group, snap, dropped, snap)
+            cache = R.restore(model, kv_src, rec_src)
+            lg, after = R.probe(model, cache, Q, "tokenwise")
+            logits[group] = lg
+            del cache, after
+        pairwise = max(
+            U.max_abs_diff(logits[a], logits[b])
+            for i, a in enumerate(GROUPS)
+            for b in GROUPS[i + 1 :]
+        )
+        ok = bool(bitwise and no_rotation and pairwise <= RECOVERY_TOL)
+        rows.append(
+            {
+                "case_id": case["case_id"],
+                "drop_bitwise_identical": bool(bitwise),
+                "no_rotation": bool(no_rotation),
+                "max_pairwise_logit_diff": pairwise,
+                "pass": ok,
+            }
+        )
+    return {"cases": rows, "pass": all(r["pass"] for r in rows)}
+
+
+@torch.inference_mode()
+def check_zero_distance_fork(
+    model,
+    all_cases: Sequence[Dict[str, Any]],
+    rope: R.RopeSpec,
+    info: Dict[str, Any],
+    chunk_lengths: Sequence[int],
+) -> Dict[str, Any]:
+    """零距离同源分叉：从同一 P 快照续写 X 得 old 再删 X，前缀 K/V 必须逐位不变且不旋转。"""
+    rows = []
+    block = max(chunk_lengths) if chunk_lengths else 1
+    for json_case in Bcases.representative_cross_length_cases(all_cases):
+        case = Bcases.from_json_row(json_case)
+        P, X, Q = case["prefix_ids"], case["removed_ids"], case["query_ids"]
+        p_len, delta = int(P.numel()), int(X.numel())
+        base_live = R.prefill(model, P)
+        exact = R.snapshot(base_live)
+        del base_live
+        fork_live = R.restore(model, exact, exact)
+        R.continue_tokens(model, fork_live, X, block_size=block if chunk_lengths else 1)
+        old = R.snapshot(fork_live)
+        del fork_live
+        dropped, stats = Bedit.drop_kv_with_stats(
+            old, p_len, p_len + delta, rope=rope, expected_layers=info["attention_layers"]
+        )
+        prefix_bitwise = all(
+            torch.equal(dropped.kv[i]["keys"], exact.kv[i]["keys"])
+            and torch.equal(dropped.kv[i]["values"], exact.kv[i]["values"])
+            for i in exact.kv
+        )
+        no_rotation = stats["rotated"] is False and stats["delta"] == delta and stats["suffix_len"] == 0
+        logits = {}
+        for group in GROUPS:
+            kv_src, rec_src = group_channels(group, old, dropped, exact)
+            cache = R.restore(model, kv_src, rec_src)
+            lg, after = R.probe(model, cache, Q, "tokenwise")
+            logits[group] = lg
+            del cache, after
+        ab = U.max_abs_diff(logits["A"], logits["B"])
+        cd = U.max_abs_diff(logits["C"], logits["D"])
+        ac_info = U.max_abs_diff(logits["A"], logits["C"])
+        ok = bool(prefix_bitwise and no_rotation and ab <= RECOVERY_TOL and cd <= RECOVERY_TOL)
+        rows.append(
+            {
+                "case_id": case["case_id"],
+                "kind": case["kind"],
+                "delta": delta,
+                "p_len": p_len,
+                "continuation_block": int(block if chunk_lengths else 1),
+                "prefix_kv_bitwise_unchanged": bool(prefix_bitwise),
+                "no_rotation": bool(no_rotation),
+                "ab_max_abs": ab,
+                "cd_max_abs": cd,
+                "ac_info_max_abs": ac_info,
+                "pass": ok,
+            }
+        )
+    return {"cases": rows, "pass": all(r["pass"] for r in rows)}
+
+
+@torch.inference_mode()
+def check_cross_length(
+    model,
+    all_cases: Sequence[Dict[str, Any]],
+    rope: R.RopeSpec,
+    info: Dict[str, Any],
+) -> Dict[str, Any]:
+    """跨长度标定：空后缀下整段预填充 P+X 与 P，记录 A/B、C/D 的 KL 与 Top-1 翻转。"""
+    rows = []
+    for json_case in Bcases.representative_cross_length_cases(all_cases):
+        case = Bcases.from_json_row(json_case)
+        P, X, Q = case["prefix_ids"], case["removed_ids"], case["query_ids"]
+        p_len, delta = int(P.numel()), int(X.numel())
+        live_old = R.prefill(model, torch.cat([P, X]))
+        old = R.snapshot(live_old)
+        del live_old
+        live_exact = R.prefill(model, P)
+        exact = R.snapshot(live_exact)
+        del live_exact
+        dropped, stats = Bedit.drop_kv_with_stats(
+            old, p_len, p_len + delta, rope=rope, expected_layers=info["attention_layers"]
+        )
+        retained_ok = all(
+            torch.equal(dropped.kv[i]["keys"], old.kv[i]["keys"][..., :p_len, :])
+            and torch.equal(dropped.kv[i]["values"], old.kv[i]["values"][..., :p_len, :])
+            for i in old.kv
+        )
+        positions_ok = (
+            stats["target_len"] == p_len and stats["suffix_len"] == 0 and stats["rotated"] is False
+        )
+        logits = {}
+        for group in GROUPS:
+            kv_src, rec_src = group_channels(group, old, dropped, exact)
+            cache = R.restore(model, kv_src, rec_src)
+            lg, after = R.probe(model, cache, Q, "tokenwise")
+            logits[group] = lg
+            del cache, after
+        rows.append(
+            {
+                "case_id": case["case_id"],
+                "kind": case["kind"],
+                "delta": delta,
+                "p_len": p_len,
+                "d": 0,
+                "retained_kv_bitwise_equal_old_slice": bool(retained_ok),
+                "no_rotation": bool(stats["rotated"] is False),
+                "positions_ok": bool(positions_ok),
+                "ab_kl": U.kl_divergence(logits["A"], logits["B"]),
+                "ab_max_abs": U.max_abs_diff(logits["A"], logits["B"]),
+                "ab_top1_flip": U.top1_mismatch(logits["A"], logits["B"]),
+                "cd_kl": U.kl_divergence(logits["C"], logits["D"]),
+                "cd_max_abs": U.max_abs_diff(logits["C"], logits["D"]),
+                "cd_top1_flip": U.top1_mismatch(logits["C"], logits["D"]),
+                "structural_pass": bool(retained_ok and stats["rotated"] is False and positions_ok),
+            }
+        )
+    return {"cases": rows, "structural_pass": all(r["structural_pass"] for r in rows)}
+
+
+@torch.inference_mode()
+def check_same_text_chunking(
+    model,
+    all_cases: Sequence[Dict[str, Any]],
+    rope: R.RopeSpec,
+    info: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """相同文本分块对照：整段计算 vs 留最后 1 个 Token 单步接续。"""
+    by_id = {c["case_id"]: c for c in all_cases}
+    samples: List[Tuple[str, Dict[str, Any]]] = []
+    for task_idx in (0, 1):
+        for kind in Bcases.MATRIX_KINDS:
+            samples.append(("matrix", by_id[f"m{task_idx:02d}-{kind}-dx256-p512"]))
+            samples.append(("distance", by_id[f"dist-t{task_idx:02d}-{kind}-d4096"]))
+    obs: List[Dict[str, Any]] = []
+    for design, json_case in samples:
+        case = Bcases.from_json_row(json_case)
+        P, S, Q = case["prefix_ids"], case["suffix_ids"], case["query_ids"]
+        hist = torch.cat([P, S])
+        live_w = R.prefill(model, hist)
+        snap_w = R.snapshot(live_w)
+        del live_w
+        cache = R.restore(model, snap_w, snap_w)
+        logits_w, after = R.probe(model, cache, Q, "tokenwise")
+        del cache, after
+
+        live_p = R.prefill(model, hist[:-1])
+        snap_p = R.snapshot(live_p)
+        R.continue_tokens(model, live_p, hist[-1:], block_size=1)
+        snap_tail = R.snapshot(live_p)
+        del live_p, snap_p
+        cache = R.restore(model, snap_tail, snap_tail)
+        logits_t, after = R.probe(model, cache, Q, "tokenwise")
+        del cache, after
+
+        state_rows = head_state_stats(snap_tail, snap_w, info)
+        obs.append(
+            {
+                "design": design,
+                "case_id": json_case["case_id"],
+                "kind": json_case["kind"],
+                "history_len": int(hist.numel()),
+                "kl": U.kl_divergence(logits_w, logits_t),
+                "max_abs_diff": U.max_abs_diff(logits_w, logits_t),
+                "top1_mismatch": U.top1_mismatch(logits_w, logits_t),
+                "state_rows": state_rows,
+            }
+        )
+        del snap_w, snap_tail
+    return obs
+
+
+@torch.inference_mode()
+def check_order_swap(
+    model,
+    smoke: Sequence[Dict[str, Any]],
+    outcomes: Dict[str, Dict[str, Any]],
+    rope: R.RopeSpec,
+    info: Dict[str, Any],
+) -> Dict[str, Any]:
+    """交换执行顺序（D,C,B,A）重跑，比较各组输出并检查源快照不变。"""
+    rows = []
+    for json_case in smoke:
+        case = Bcases.from_json_row(json_case)
+        out = execute_case(
+            model,
+            case,
+            rope,
+            info,
+            order=("D", "C", "B", "A"),
+            check_snapshot_immutability=True,
+        )
+        orig = outcomes[case["case_id"]]
+        diffs = {
+            group: U.max_abs_diff(out["logits"][group], orig["logits"][group]) for group in GROUPS
+        }
+        max_diff = max(diffs.values())
+        ok = bool(max_diff <= RECOVERY_TOL)
+        rows.append(
+            {
+                "case_id": case["case_id"],
+                "max_abs_diff": max_diff,
+                "group_diffs": diffs,
+                "pass": ok,
+            }
+        )
+    return {"cases": rows, "pass": all(r["pass"] for r in rows)}
+
+
+@torch.inference_mode()
+def measure_state_stats_seconds(
+    model, smoke: Sequence[Dict[str, Any]], rope: R.RopeSpec, info: Dict[str, Any], repeats: int = 3
+) -> float:
+    """测量单例逐层逐头统计耗时（用于 B3 预算）。"""
+    case = Bcases.from_json_row(smoke[0])
+    P, X, S = case["prefix_ids"], case["removed_ids"], case["suffix_ids"]
+    live_old = R.prefill(model, torch.cat([P, X, S]))
+    old = R.snapshot(live_old)
+    del live_old
+    live_exact = R.prefill(model, torch.cat([P, S]))
+    exact = R.snapshot(live_exact)
+    del live_exact
+    times = []
+    for _ in range(repeats):
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        head_state_stats(old, exact, info)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        times.append(time.perf_counter() - t0)
+    return float(statistics.median(times))
+
+
+# --------------------------------------------------------------------------- 噪声标定
+def build_noise(
+    no_edit_obs: Sequence[Dict[str, Any]],
+    cross_checks: Dict[str, Any],
+    chunk_obs: Sequence[Dict[str, Any]],
+    rec_layers: Sequence[int],
+    n_heads: int = 32,
+) -> Dict[str, Any]:
+    """冻结 τKL 与逐头 τH（含分母过小的不可判定标记）。"""
+    kl_values: List[float] = [TAU_KL_FLOOR]
+    for row in no_edit_obs:
+        kl_values.append(float(row["kl"]))
+    for row in cross_checks["cases"]:
+        kl_values.append(float(row["ab_kl"]))
+        kl_values.append(float(row["cd_kl"]))
+    for row in chunk_obs:
+        kl_values.append(float(row["kl"]))
+    tau_kl = max(kl_values)
+
+    head_obs: Dict[Tuple[int, int], List[Dict[str, Any]]] = {
+        (int(layer), head): [] for layer in rec_layers for head in range(n_heads)
+    }
+    for row in chunk_obs:
+        for state in row["state_rows"]:
+            if state["channel"] != "gdn":
+                continue
+            key = (int(state["layer"]), int(state["head"]))
+            head_obs.setdefault(key, []).append(
+                {
+                    "source": f"same_text_chunking:{row['case_id']}",
+                    "num": float(state["num"]),
+                    "den": float(state["den"]),
+                    "rel": float(state["rel"]),
+                }
+            )
+    # 无编辑重放的 GDN 头状态差（快照逐位一致 → 0）
+    for key, entries in head_obs.items():
+        den = max((e["den"] for e in entries), default=0.0)
+        entries.append({"source": "no_edit_restore", "num": 0.0, "den": den, "rel": 0.0})
+
+    tau_head: Dict[str, Any] = {}
+    undetermined: List[str] = []
+    for key in sorted(head_obs):
+        layer, head = key
+        entries = head_obs[key]
+        max_den = max((e["den"] for e in entries), default=0.0)
+        max_rel = max((e["rel"] for e in entries), default=0.0)
+        label = f"{layer}:{head}"
+        if max_den < DEN_FLOOR:
+            undetermined.append(label)
+            tau_head[label] = {"layer": layer, "head": head, "tau": None, "undetermined": True, "max_den": max_den}
+        else:
+            tau_head[label] = {
+                "layer": layer,
+                "head": head,
+                "tau": max(max_rel, TAU_H_FLOOR),
+                "undetermined": False,
+                "max_den": max_den,
+            }
+    return {
+        "tau_kl": tau_kl,
+        "tau_head": tau_head,
+        "undetermined_heads": undetermined,
+        "floor": {"tau_kl": TAU_KL_FLOOR, "tau_h": TAU_H_FLOOR, "den_floor": DEN_FLOOR},
+        "sources": {
+            "tau_kl": [
+                "no_edit_replay",
+                "cross_length",
+                "same_text_chunking",
+            ],
+            "tau_head": ["no_edit_restore", "same_text_chunking"],
+        },
+        "no_edit_observations": list(no_edit_obs),
+        "cross_length_observations": cross_checks,
+        "same_text_chunking_observations": [
+            {k: v for k, v in row.items() if k != "state_rows"} for row in chunk_obs
+        ],
+        "same_text_chunking_conv": [
+            {
+                "case_id": row["case_id"],
+                "rows": [s for s in row["state_rows"] if s["channel"] == "conv"],
+            }
+            for row in chunk_obs
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- 预算（B 侧）
+def _timing_bucket(timing_rows: Sequence[Dict[str, Any]]):
+    hist = {
+        int(r["history_len"]): r
+        for r in timing_rows
+        if r["scenario"] == "history_prefill" and r["mode"] == "tokenwise"
+    }
+    lengths = sorted(hist)
+
+    def bucket(n: int) -> Dict[str, Any]:
+        for length in lengths:
+            if length >= n:
+                return hist[length]
+        raise PreflightError(f"长度 {n} 超过 A 阶段实测最大长度 {lengths[-1]}")
+
+    return bucket
+
+
+def update_budget_from_smoke(
+    smoke_times: Sequence[Dict[str, Any]],
+    a_timing_rows: Sequence[Dict[str, Any]],
+    question_len_b: int,
+    question_len_a: int,
+    state_stats_s: float,
+    available_hours: float = DEFAULT_AVAILABLE_HOURS,
+    reserved_hours: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """用 B1 实测单例耗时与长度分布重新估算正式矩阵和距离扫描机时。"""
+    reserved = dict(reserved_hours or DEFAULT_RESERVED_HOURS)
+    stratum: Dict[Tuple[int, int], List[float]] = {}
+    for row in smoke_times:
+        key = (int(row["delta"]), int(row["p_len"]))
+        stratum.setdefault(key, []).append(float(row["total_s"]))
+    strata_median = {k: float(statistics.median(v)) for k, v in stratum.items()}
+    if len(strata_median) < 9:
+        raise PreflightError(f"冒烟分层不足 9 个（Δ×P 长），实际 {len(strata_median)}")
+    # 每个 (Δ, P 长) 分层在正式矩阵中有 20 任务 × 2 语义 = 40 例
+    matrix_seconds = 40.0 * sum(strata_median.values())
+
+    bucket = _timing_bucket(a_timing_rows)
+    q_scale = question_len_b / max(question_len_a, 1)
+
+    def case_seconds(old_len: int, edited_len: int) -> float:
+        b_old, b_edit = bucket(old_len), bucket(edited_len)
+        b_probe = bucket(max(old_len, edited_len))
+        probe = b_probe["continue_s"] * q_scale
+        total = (b_old["prefill_s"] + b_old["snapshot_s"]) + (b_edit["prefill_s"] + b_edit["snapshot_s"])
+        total += 4.0 * (b_probe["restore_s"] + probe)
+        return float(total)
+
+    distance_inference_seconds = 0.0
+    for d in Bcases.DISTANCE_DS:
+        for _ in range(20):
+            distance_inference_seconds += case_seconds(512 + 256 + d, 512 + d)
+    distance_seconds = distance_inference_seconds + 100.0 * state_stats_s
+
+    matrix_hours = matrix_seconds / 3600.0
+    distance_hours = distance_seconds / 3600.0
+    reserved_total = float(sum(reserved.values()))
+    remaining = available_hours - reserved_total
+    return {
+        "method": "B1 实测分层单例耗时（矩阵）+ A 计时分档按问题长度缩放（距离）+ 逐头统计实测开销",
+        "strata_measured_seconds": {f"dx{d}-p{p}": v for (d, p), v in sorted(strata_median.items())},
+        "matrix": {"cases": 360, "seconds": matrix_seconds, "hours": matrix_hours},
+        "distance": {
+            "cases": 100,
+            "inference_seconds": distance_inference_seconds,
+            "state_stats_seconds": 100.0 * state_stats_s,
+            "seconds": distance_seconds,
+            "hours": distance_hours,
+        },
+        "total_hours": matrix_hours + distance_hours,
+        "available_hours": available_hours,
+        "reserved_hours": reserved,
+        "reserved_total_hours": reserved_total,
+        "remaining_after_reserved_hours": remaining,
+        "fits_budget": bool(matrix_hours + distance_hours <= remaining),
+    }
+
+
+def _summarize_paired(paired_rows: Sequence[Dict[str, Any]]) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """按语义汇总样本数、均值、中位数与反例计数；并按 (任务, Δ, 位置) 配对比较两类语义。"""
+    columns = [
+        "slice",
+        "n",
+        "kl_B_mean",
+        "kl_B_median",
+        "kl_C_mean",
+        "kl_C_median",
+        "kl_D_mean",
+        "kl_D_median",
+        "kv_increment_median",
+        "rec_increment_median",
+        "joint_increment_median",
+        "interaction_mean",
+        "interaction_median",
+        "b_gt_c_count",
+        "c_gt_b_count",
+        "interaction_pos_count",
+        "interaction_neg_count",
+        "paired_retract_minus_evict_median",
+        "paired_retract_gt_evict_count",
+        "paired_evict_gt_retract_count",
+    ]
+    rows: List[Dict[str, Any]] = []
+    for kind in Bcases.MATRIX_KINDS:
+        sub = [r for r in paired_rows if r["kind"] == kind]
+        if not sub:
+            continue
+        vals = lambda key: [float(r[key]) for r in sub]
+        rows.append(
+            {
+                "slice": f"kind={kind}",
+                "n": len(sub),
+                "kl_B_mean": statistics.fmean(vals("kl_B")),
+                "kl_B_median": statistics.median(vals("kl_B")),
+                "kl_C_mean": statistics.fmean(vals("kl_C")),
+                "kl_C_median": statistics.median(vals("kl_C")),
+                "kl_D_mean": statistics.fmean(vals("kl_D")),
+                "kl_D_median": statistics.median(vals("kl_D")),
+                "kv_increment_median": statistics.median(vals("kv_increment")),
+                "rec_increment_median": statistics.median(vals("rec_increment")),
+                "joint_increment_median": statistics.median(vals("joint_increment")),
+                "interaction_mean": statistics.fmean(vals("interaction")),
+                "interaction_median": statistics.median(vals("interaction")),
+                "b_gt_c_count": sum(1 for r in sub if float(r["kl_B"]) > float(r["kl_C"])),
+                "c_gt_b_count": sum(1 for r in sub if float(r["kl_C"]) > float(r["kl_B"])),
+                "interaction_pos_count": sum(1 for r in sub if float(r["interaction"]) > 0),
+                "interaction_neg_count": sum(1 for r in sub if float(r["interaction"]) < 0),
+                "paired_retract_minus_evict_median": "",
+                "paired_retract_gt_evict_count": "",
+                "paired_evict_gt_retract_count": "",
+            }
+        )
+    # 同类任务变体配对：RETRACT 与 EVICT 在同一 (task, Δ, position) 下比较
+    buckets: Dict[Tuple[str, str, str, str], Dict[str, Dict[str, Any]]] = {}
+    for r in paired_rows:
+        key = (str(r["task_id"]), str(r["delta"]), str(r["position"]), str(r["d"]))
+        buckets.setdefault(key, {})[r["kind"]] = r
+    pairs = [v for v in buckets.values() if "EVICT" in v and "RETRACT" in v]
+    if pairs:
+        diffs = {
+            metric: [float(p["RETRACT"][metric]) - float(p["EVICT"][metric]) for p in pairs]
+            for metric in ("kl_B", "kl_C", "kl_D", "interaction")
+        }
+        row = {c: "" for c in columns}
+        row.update(
+            {
+                "slice": "paired_retract_minus_evict",
+                "n": len(pairs),
+                "kl_B_median": statistics.median(diffs["kl_B"]),
+                "kl_C_median": statistics.median(diffs["kl_C"]),
+                "kl_D_median": statistics.median(diffs["kl_D"]),
+                "interaction_median": statistics.median(diffs["interaction"]),
+                "paired_retract_minus_evict_median": statistics.median(diffs["kl_D"]),
+                "paired_retract_gt_evict_count": sum(1 for x in diffs["kl_D"] if x > 0),
+                "paired_evict_gt_retract_count": sum(1 for x in diffs["kl_D"] if x < 0),
+            }
+        )
+        rows.append(row)
+    return columns, rows
+
+
+# --------------------------------------------------------------------------- 批量写出
+def _write_batch_tables(
+    batch_dir: Path,
+    cases: Sequence[Dict[str, Any]],
+    group_rows: Sequence[Dict[str, Any]],
+    paired_rows: Sequence[Dict[str, Any]],
+    extra_paired_columns: Sequence[str] = (),
+) -> Dict[str, Any]:
+    # 主键唯一性校验
+    case_ids = [c["case_id"] for c in cases]
+    if len(case_ids) != len(set(case_ids)):
+        raise RuntimeError("cases 中存在重复 case_id")
+    group_keys = [(r["case_id"], r["group"]) for r in group_rows]
+    if len(group_keys) != len(set(group_keys)):
+        raise RuntimeError("groups 中存在重复 (case_id, group)")
+    paired_ids = [r["case_id"] for r in paired_rows]
+    if len(paired_ids) != len(set(paired_ids)):
+        raise RuntimeError("paired 中存在重复 case_id")
+    if set(paired_ids) != set(case_ids):
+        raise RuntimeError("paired 的 case_id 集合与 cases 不一致")
+    if not set(k[0] for k in group_keys).issubset(set(case_ids)):
+        raise RuntimeError("groups 含未知 case_id")
+
+    U.write_jsonl(batch_dir / "cases.jsonl", [Bcases.to_json_ready(c) for c in cases])
+    # groups.jsonl 为每例每组一行的 JSONL
+    U.write_jsonl(batch_dir / "groups.jsonl", group_rows)
+    U.write_csv(batch_dir / "paired.csv", paired_rows, PAIRED_COLUMNS + list(extra_paired_columns))
+    return {
+        "cases_sha256": U.sha256_file(batch_dir / "cases.jsonl"),
+        "groups_sha256": U.sha256_file(batch_dir / "groups.jsonl"),
+        "paired_sha256": U.sha256_file(batch_dir / "paired.csv"),
+    }
+
+
+# --------------------------------------------------------------------------- smoke
+def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
+    run = Path(run_dir).resolve()
+    root = Path(research_root).resolve()
+    smoke_dir = run / "b" / "smoke"
+    _refuse_existing(smoke_dir, ["cases.jsonl", "groups.jsonl", "paired.csv", "summary.csv", "noise.json", "status.json"])
+    pre = preflight_a(run, root)
+    cfg = ModelConfig.load(pre["config_path"])
+    model, tok = R.load(pre["config_path"])
+    info = R.describe(model, tok, cfg)
+    rope = R.rope_spec(model)
+
+    smoke_dir.mkdir(parents=True, exist_ok=True)
+    all_cases = Bcases.matrix_cases(tok, seed=seed)
+    if len(all_cases) != 360:
+        raise RuntimeError(f"矩阵样本数 {len(all_cases)} != 360")
+    smoke = Bcases.smoke_cases(all_cases)
+    U.write_jsonl(smoke_dir / "cases.jsonl", [Bcases.to_json_ready(c) for c in smoke])
+    cases_sha = U.sha256_file(smoke_dir / "cases.jsonl")
+
+    outcomes: Dict[str, Dict[str, Any]] = {}
+    group_rows: List[Dict[str, Any]] = []
+    paired_rows: List[Dict[str, Any]] = []
+    smoke_times: List[Dict[str, Any]] = []
+    no_edit_obs: List[Dict[str, Any]] = []
+    t_batch = time.perf_counter()
+    for json_case in smoke:
+        case = Bcases.from_json_row(json_case)
+        outcome = execute_case(
+            model, case, rope, info, no_edit_live=True, check_snapshot_immutability=True
+        )
+        outcomes[case["case_id"]] = outcome
+        group_rows.extend(make_group_rows(json_case, outcome))
+        paired_rows.append(make_paired_row(json_case, outcome))
+        smoke_times.append(
+            {
+                "case_id": case["case_id"],
+                "task_id": case["task_id"],
+                "kind": case["kind"],
+                "delta": case["delta"],
+                "p_len": int(case["prefix_ids"].numel()),
+                "d": case["d"],
+                "total_s": outcome["total_s"],
+            }
+        )
+        no_edit_obs.append({"case_id": case["case_id"], **outcome["no_edit"]})
+    smoke_seconds = time.perf_counter() - t_batch
+
+    if len(group_rows) != 80 or len({(r["case_id"], r["group"]) for r in group_rows}) != 80:
+        raise RuntimeError("冒烟应产生 80 条唯一四组记录")
+
+    # 自检（另存，不混入正式样本）
+    rope_report = Bedit.rope_selfcheck(model, seed=seed)
+    empty_checks = check_empty_deletion(model, smoke, rope, info)
+    chunk_lengths = pre["checks"].get("chunked", {}).get("validated", [])
+    fork_checks = check_zero_distance_fork(model, all_cases, rope, info, chunk_lengths)
+    cross_checks = check_cross_length(model, all_cases, rope, info)
+    chunk_obs = check_same_text_chunking(model, all_cases, rope, info)
+    order_swap = check_order_swap(model, smoke, outcomes, rope, info)
+    state_stats_s = measure_state_stats_seconds(model, smoke, rope, info)
+
+    noise = build_noise(
+        no_edit_obs,
+        cross_checks,
+        chunk_obs,
+        rec_layers=info["recurrent_layers"],
+        n_heads=int(info["linear_num_value_heads"]),
+    )
+    U.write_json(smoke_dir / "noise.json", noise)
+
+    hashes = _write_batch_tables(smoke_dir, smoke, group_rows, paired_rows)
+    sum_cols, sum_rows = _summarize_paired(paired_rows)
+    U.write_csv(smoke_dir / "summary.csv", sum_rows, sum_cols)
+    hashes["summary_sha256"] = U.sha256_file(smoke_dir / "summary.csv")
+
+    # 预算更新
+    question_len_b = int(Bcases.from_json_row(smoke[0])["query_ids"].numel())
+    budget = update_budget_from_smoke(
+        smoke_times,
+        pre["timing_rows"],
+        question_len_b=question_len_b,
+        question_len_a=pre["question_len_a"],
+        state_stats_s=state_stats_s,
+    )
+
+    selfcheck = {
+        "delta_rope_reference": rope_report,
+        "empty_deletion": empty_checks,
+        "zero_distance_fork": fork_checks,
+        "cross_length": cross_checks,
+        "same_text_chunking": [
+            {k: v for k, v in row.items() if k != "state_rows"} for row in chunk_obs
+        ],
+        "order_swap": order_swap,
+    }
+    selfcheck_pass = bool(
+        rope_report["pass"]
+        and empty_checks["pass"]
+        and fork_checks["pass"]
+        and cross_checks["structural_pass"]
+        and order_swap["pass"]
+    )
+    noise_pass = bool(math.isfinite(noise["tau_kl"]) and noise["tau_kl"] >= TAU_KL_FLOOR)
+    status_value = "pass" if (selfcheck_pass and noise_pass and budget["fits_budget"]) else "invalid"
+
+    status = {
+        "status": status_value,
+        "run_id": run.name,
+        "batch": "b1_smoke",
+        "seed": seed,
+        "counts": {
+            "expected_cases": 20,
+            "actual_cases": len(smoke),
+            "expected_group_records": 80,
+            "actual_group_records": len(group_rows),
+            "paired_rows": len(paired_rows),
+        },
+        "a_run": {
+            "run_id": run.name,
+            "status": pre["a_status"]["status"],
+            "config_sha256": pre["manifest"]["config"]["sha256"],
+            "feed": pre["manifest"]["config"]["query_feed"],
+            "manifest_sha256": U.sha256_file(run / "a" / "manifest.json"),
+            "checks_sha256": U.sha256_file(run / "a" / "checks.json"),
+        },
+        "inputs": {
+            "cases_sha256": cases_sha,
+            "cases_path": "b/smoke/cases.jsonl",
+            "design": "matrix-evidence-suffix (20 smoke cases covering 18 strata + 2 extra tasks)",
+        },
+        "hashes": hashes,
+        "source_sha256": U.hash_sources(
+            root, ("noa_r0/*.py", "configs/*.yaml", "pyproject.toml", "tests/*.py")
+        ),
+        "selfcheck": selfcheck,
+        "selfcheck_pass": selfcheck_pass,
+        "noise": {
+            "tau_kl": noise["tau_kl"],
+            "tau_head_heads": len(noise["tau_head"]),
+            "undetermined_heads": len(noise["undetermined_heads"]),
+            "path": "b/smoke/noise.json",
+            "sha256": U.sha256_file(smoke_dir / "noise.json"),
+        },
+        "noise_pass": noise_pass,
+        "budget": budget,
+        "timing": {
+            "smoke_wall_seconds": smoke_seconds,
+            "smoke_wall_seconds_per_case": smoke_seconds / max(len(smoke), 1),
+            "question_len": question_len_b,
+            "state_stats_seconds_per_case": state_stats_s,
+            "smoke_case_times": smoke_times,
+        },
+        "failures": [],
+        "written_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    U.write_json(smoke_dir / "status.json", status)
+    _write_b_report_smoke(run, status, noise, smoke, paired_rows)
+    print(json.dumps({k: status[k] for k in ("status", "counts", "selfcheck_pass", "noise", "budget")}, ensure_ascii=False, indent=2))
+    return 0 if status_value == "pass" else 1
+
+
+# --------------------------------------------------------------------------- matrix (B2)
+def run_matrix_full(run_dir: str, research_root: str, seed: int = 42) -> int:
+    run = Path(run_dir).resolve()
+    root = Path(research_root).resolve()
+    matrix_dir = run / "b" / "matrix"
+    names = ["cases.jsonl", "groups.jsonl", "paired.csv", "summary.csv", "window-diagnostic.csv", "status.json"]
+    _refuse_existing(matrix_dir, names)
+    pre = preflight_a(run, root)
+    require_pass(run, "b/smoke", "B1 冒烟")
+    noise = U.read_json(run / "b" / "smoke" / "noise.json")
+    cfg = ModelConfig.load(pre["config_path"])
+    model, tok = R.load(pre["config_path"])
+    info = R.describe(model, tok, cfg)
+    rope = R.rope_spec(model)
+
+    matrix_dir.mkdir(parents=True, exist_ok=True)
+    cases = Bcases.matrix_cases(tok, seed=seed)
+    if len(cases) != 360:
+        raise RuntimeError(f"矩阵样本数 {len(cases)} != 360")
+    U.write_jsonl(matrix_dir / "cases.jsonl", [Bcases.to_json_ready(c) for c in cases])
+    cases_sha = U.sha256_file(matrix_dir / "cases.jsonl")
+
+    window_ids = {
+        f"m{task:02d}-{kind}-dx{WINDOW_DELTA}-p{WINDOW_P_LEN}"
+        for task in range(WINDOW_TASKS)
+        for kind in Bcases.MATRIX_KINDS
+    }
+    group_rows: List[Dict[str, Any]] = []
+    paired_rows: List[Dict[str, Any]] = []
+    window_rows: List[Dict[str, Any]] = []
+    t_batch = time.perf_counter()
+    for idx, json_case in enumerate(cases):
+        case = Bcases.from_json_row(json_case)
+        ws = WINDOW_WS if json_case["case_id"] in window_ids else ()
+        outcome = execute_case(model, case, rope, info, window_ws=ws, check_snapshot_immutability=True)
+        group_rows.extend(make_group_rows(json_case, outcome))
+        paired_rows.append(make_paired_row(json_case, outcome))
+        window_rows.extend(outcome["window"])
+        del outcome
+        if (idx + 1) % 20 == 0 and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    batch_seconds = time.perf_counter() - t_batch
+
+    if len(group_rows) != 1440:
+        raise RuntimeError(f"矩阵四组记录 {len(group_rows)} != 1440")
+    hashes = _write_batch_tables(matrix_dir, cases, group_rows, paired_rows)
+    sum_cols, sum_rows = _summarize_paired(paired_rows)
+    U.write_csv(matrix_dir / "summary.csv", sum_rows, sum_cols)
+    hashes["summary_sha256"] = U.sha256_file(matrix_dir / "summary.csv")
+    U.write_csv(matrix_dir / "window-diagnostic.csv", window_rows, WINDOW_COLUMNS)
+
+    # 分层计数核对：18 层 × 20 例
+    strata: Dict[str, int] = {}
+    for case in cases:
+        key = f"{case['kind']}-dx{case['delta']}-{case['position']}"
+        strata[key] = strata.get(key, 0) + 1
+    strata_ok = len(strata) == 18 and all(v == 20 for v in strata.values())
+
+    status = {
+        "status": "pass" if strata_ok else "invalid",
+        "run_id": run.name,
+        "batch": "b2_matrix",
+        "seed": seed,
+        "counts": {
+            "expected_cases": 360,
+            "actual_cases": len(cases),
+            "expected_group_records": 1440,
+            "actual_group_records": len(group_rows),
+            "window_diagnostic_rows": len(window_rows),
+        },
+        "strata": strata,
+        "strata_ok": bool(strata_ok),
+        "evidence": "suffix",
+        "noise_sha256": U.sha256_file(run / "b" / "smoke" / "noise.json"),
+        "inputs": {"cases_sha256": cases_sha},
+        "hashes": hashes,
+        "source_sha256": U.hash_sources(
+            root, ("noa_r0/*.py", "configs/*.yaml", "pyproject.toml", "tests/*.py")
+        ),
+        "wall_seconds": batch_seconds,
+        "failures": [],
+        "written_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    U.write_json(matrix_dir / "status.json", status)
+    _write_b_report_full(run, status, paired_rows, window_rows, noise)
+    print(json.dumps({"status": status["status"], "counts": status["counts"], "strata_ok": strata_ok}, ensure_ascii=False, indent=2))
+    return 0 if status["status"] == "pass" else 1
+
+
+# --------------------------------------------------------------------------- distance (B3)
+def run_distance(
+    run_dir: str,
+    research_root: str,
+    per_kind: int = 10,
+    distances: Sequence[int] = Bcases.DISTANCE_DS,
+    seed: int = 42,
+) -> int:
+    run = Path(run_dir).resolve()
+    root = Path(research_root).resolve()
+    dist_dir = run / "b" / "distance"
+    names = ["cases.jsonl", "groups.jsonl", "paired.csv", "summary.csv", "states.csv", "status.json"]
+    _refuse_existing(dist_dir, names)
+    pre = preflight_a(run, root)
+    require_pass(run, "b/smoke", "B1 冒烟")
+    require_pass(run, "b/matrix", "B2 正式矩阵")
+    noise = U.read_json(run / "b" / "smoke" / "noise.json")
+    tau_kl = float(noise["tau_kl"])
+    cfg = ModelConfig.load(pre["config_path"])
+    model, tok = R.load(pre["config_path"])
+    info = R.describe(model, tok, cfg)
+    rope = R.rope_spec(model)
+
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    cases = Bcases.distance_cases(tok, seed=seed, per_kind=per_kind, distances=list(distances))
+    U.write_jsonl(dist_dir / "cases.jsonl", [Bcases.to_json_ready(c) for c in cases])
+    cases_sha = U.sha256_file(dist_dir / "cases.jsonl")
+
+    group_rows: List[Dict[str, Any]] = []
+    paired_rows: List[Dict[str, Any]] = []
+    state_rows: List[Dict[str, Any]] = []
+    affected_tasks: List[Dict[str, Any]] = []
+    t_batch = time.perf_counter()
+    for idx, json_case in enumerate(cases):
+        case = Bcases.from_json_row(json_case)
+        outcome = execute_case(
+            model, case, rope, info, want_state_stats=True, check_snapshot_immutability=True
+        )
+        group_rows.extend(make_group_rows(json_case, outcome))
+        extra: Dict[str, Any] = {}
+        if json_case["d"] == 0:
+            logits = outcome["logits"]
+            ab_kl = U.kl_divergence(logits["A"], logits["B"])
+            cd_kl = U.kl_divergence(logits["C"], logits["D"])
+            extra = {
+                "cross_len_ab_kl": ab_kl,
+                "cross_len_cd_kl": cd_kl,
+                "cross_len_ab_max_abs": U.max_abs_diff(logits["A"], logits["B"]),
+                "cross_len_cd_max_abs": U.max_abs_diff(logits["C"], logits["D"]),
+            }
+            if max(ab_kl, cd_kl) > tau_kl:
+                affected_tasks.append(
+                    {
+                        "case_id": case["case_id"],
+                        "task_id": case["task_id"],
+                        "kind": case["kind"],
+                        "ab_kl": ab_kl,
+                        "cd_kl": cd_kl,
+                        "tau_kl": tau_kl,
+                    }
+                )
+        paired_rows.append(make_paired_row(json_case, outcome, extra=extra))
+        for row in outcome["state_stats"] or []:
+            state_rows.append(
+                {
+                    "case_id": case["case_id"],
+                    "task_id": case["task_id"],
+                    "kind": case["kind"],
+                    "distance": json_case["d"],
+                    "channel": row["channel"],
+                    "layer": row["layer"],
+                    "head": row["head"],
+                    "num": row["num"],
+                    "den": row["den"],
+                    "rel": row["rel"],
+                }
+            )
+        del outcome
+        if (idx + 1) % 10 == 0 and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    batch_seconds = time.perf_counter() - t_batch
+
+    n_cases_expected = per_kind * len(Bcases.MATRIX_KINDS) * len(distances)
+    if len(cases) != n_cases_expected:
+        raise RuntimeError(f"距离样本数 {len(cases)} != {n_cases_expected}")
+    if len(group_rows) != 4 * len(cases):
+        raise RuntimeError(f"四组记录 {len(group_rows)} != {4 * len(cases)}")
+    expected_states = len(cases) * (24 * 32 + 24)
+    if len(state_rows) != expected_states:
+        raise RuntimeError(f"状态记录 {len(state_rows)} != {expected_states}")
+
+    extra_cols = [
+        "cross_len_ab_kl",
+        "cross_len_cd_kl",
+        "cross_len_ab_max_abs",
+        "cross_len_cd_max_abs",
+    ]
+    hashes = _write_batch_tables(dist_dir, cases, group_rows, paired_rows, extra_paired_columns=extra_cols)
+    sum_cols, sum_rows = _summarize_paired(paired_rows)
+    U.write_csv(dist_dir / "summary.csv", sum_rows, sum_cols)
+    hashes["summary_sha256"] = U.sha256_file(dist_dir / "summary.csv")
+    U.write_csv(dist_dir / "states.csv", state_rows, STATE_COLUMNS)
+
+    status = {
+        "status": "pass",
+        "run_id": run.name,
+        "batch": "b3_distance",
+        "seed": seed,
+        "distances": [int(d) for d in distances],
+        "per_kind": int(per_kind),
+        "counts": {
+            "expected_cases": n_cases_expected,
+            "actual_cases": len(cases),
+            "expected_group_records": 4 * len(cases),
+            "actual_group_records": len(group_rows),
+            "expected_state_records": expected_states,
+            "actual_state_records": len(state_rows),
+        },
+        "evidence": "prefix",
+        "tau_kl_frozen": tau_kl,
+        "cross_length_d0_affected": affected_tasks,
+        "cross_length_d0_note": "d=0 两对跨长度差异超过冻结 τKL 的任务需先排查位置与执行路径，未解释前不用于选型。",
+        "noise_sha256": U.sha256_file(run / "b" / "smoke" / "noise.json"),
+        "inputs": {"cases_sha256": cases_sha},
+        "hashes": hashes,
+        "source_sha256": U.hash_sources(
+            root, ("noa_r0/*.py", "configs/*.yaml", "pyproject.toml", "tests/*.py")
+        ),
+        "wall_seconds": batch_seconds,
+        "failures": [],
+        "written_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    U.write_json(dist_dir / "status.json", status)
+    _write_b_report_distance(run, status, paired_rows, state_rows, noise)
+    print(json.dumps({"status": status["status"], "counts": status["counts"]}, ensure_ascii=False, indent=2))
+    return 0
+
+
+# --------------------------------------------------------------------------- report.md
+def _fmt(value: float) -> str:
+    return f"{value:.6g}"
+
+
+def _write_b_report_smoke(
+    run: Path,
+    status: Dict[str, Any],
+    noise: Dict[str, Any],
+    smoke: Sequence[Dict[str, Any]],
+    paired_rows: Sequence[Dict[str, Any]],
+) -> None:
+    check = status["selfcheck"]
+    lines = [
+        "## B · 阶段 B 验收记录",
+        "",
+        "### B1 · 冒烟与数值对照（20 例 / 80 条组记录）",
+        f"- run_id: `{run.name}`；seed: {status['seed']}；状态: **{status['status']}**",
+        f"- 计数: cases={status['counts']['actual_cases']}, group_records={status['counts']['actual_group_records']}",
+        f"- Δ-RoPE 原生对照自检: {check['delta_rope_reference']['pass']}（直接上限 "
+        f"{check['delta_rope_reference']['tolerances']['direct']}，FP32 复合上限 "
+        f"{check['delta_rope_reference']['tolerances']['composite_fp32']}，BF16 复合上限 "
+        f"{check['delta_rope_reference']['tolerances']['composite_bf16']}）",
+        f"- 空删除四组一致: {check['empty_deletion']['pass']}（最大两两差 "
+        f"{_fmt(max(r['max_pairwise_logit_diff'] for r in check['empty_deletion']['cases']))}）",
+        f"- 零距离同源分叉: {check['zero_distance_fork']['pass']}（18 例；A/B 最大差 "
+        f"{_fmt(max(r['ab_max_abs'] for r in check['zero_distance_fork']['cases']))}，C/D 最大差 "
+        f"{_fmt(max(r['cd_max_abs'] for r in check['zero_distance_fork']['cases']))}）",
+        f"- 跨长度标定结构检查: {check['cross_length']['structural_pass']}（18 例）",
+        f"- 四组顺序交换复测: {check['order_swap']['pass']}（最大差 "
+        f"{_fmt(max(r['max_abs_diff'] for r in check['order_swap']['cases']))}）",
+        f"- 噪声标定: τKL={_fmt(noise['tau_kl'])}；τH 头数={len(noise['tau_head'])}；"
+        f"不可判定头={len(noise['undetermined_heads'])}",
+        "",
+        "| 语义 | Δ | 位置 | d | B KL 中位 | C KL 中位 | D KL 中位 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for kind in Bcases.MATRIX_KINDS:
+        for delta in Bcases.MATRIX_DELTAS:
+            for p_len in Bcases.MATRIX_P_LENGTHS:
+                rows = [
+                    r
+                    for r in paired_rows
+                    if r["kind"] == kind and int(r["delta"]) == delta and r["position"] == Bcases.POSITION_BY_P[p_len]
+                ]
+                if not rows:
+                    continue
+                lines.append(
+                    f"| {kind} | {delta} | {Bcases.POSITION_BY_P[p_len]} | {rows[0]['d']} | "
+                    f"{_fmt(statistics.median([r['kl_B'] for r in rows]))} | "
+                    f"{_fmt(statistics.median([r['kl_C'] for r in rows]))} | "
+                    f"{_fmt(statistics.median([r['kl_D'] for r in rows]))} |"
+                )
+    lines += [
+        "",
+        f"- 可回放 case_id: {', '.join(c['case_id'] for c in smoke[:6])} …（完整列表见 b/smoke/cases.jsonl）",
+        f"- 预算更新: 矩阵 {status['budget']['matrix']['hours']:.3f} h，距离扫描 "
+        f"{status['budget']['distance']['hours']:.3f} h，合计 {status['budget']['total_hours']:.3f} h；"
+        f"可用 {status['budget']['available_hours']} h，预留 {status['budget']['reserved_total_hours']} h；"
+        f"fits={status['budget']['fits_budget']}",
+        "- 说明: 以上为受控实验（suffix 证据矩阵 + prefix 证据距离样本），不代表真实轨迹残留；"
+        "τKL/τH 为经验噪声下限，不保证覆盖所有输入。",
+    ]
+    U.update_report_section(run, "B", "\n".join(lines))
+
+
+def _write_b_report_full(
+    run: Path,
+    status: Dict[str, Any],
+    paired_rows: Sequence[Dict[str, Any]],
+    window_rows: Sequence[Dict[str, Any]],
+    noise: Dict[str, Any],
+) -> None:
+    def med(rows, key):
+        return statistics.median([r[key] for r in rows]) if rows else float("nan")
+
+    lines = [
+        "### B2 · 360 例双通道归因",
+        f"- 计数: cases={status['counts']['actual_cases']}，group_records={status['counts']['actual_group_records']}，"
+        f"window_rows={status['counts']['window_diagnostic_rows']}；状态: **{status['status']}**",
+        f"- 分层: {status['strata']}",
+        "",
+        "| 语义 | 样本数 | B KL 中位 | C KL 中位 | D KL 中位 | I 中位 | B>C 样本 | C>B 样本 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for kind in Bcases.MATRIX_KINDS:
+        rows = [r for r in paired_rows if r["kind"] == kind]
+        b_gt_c = sum(1 for r in rows if r["kl_B"] > r["kl_C"])
+        lines.append(
+            f"| {kind} | {len(rows)} | {_fmt(med(rows, 'kl_B'))} | {_fmt(med(rows, 'kl_C'))} | "
+            f"{_fmt(med(rows, 'kl_D'))} | {_fmt(med(rows, 'interaction'))} | {b_gt_c} | {len(rows) - b_gt_c} |"
+        )
+    lines += [
+        "",
+        "#### 窗口诊断（仅 D 组线索，不计入四组）",
+        f"- 行数: {len(window_rows)}；w=64 中位 KL: {_fmt(med([r for r in window_rows if r['w'] == 64], 'kl'))}；"
+        f"w=256 中位 KL: {_fmt(med([r for r in window_rows if r['w'] == 256], 'kl'))}",
+        f"- 冻结噪声 τKL={_fmt(noise['tau_kl'])}（来自 b/smoke/noise.json）",
+        "- 说明: 窗口替换使用 exact 后缀 K/V，仅作诊断线索，不是可部署的计算节省。",
+    ]
+    U.update_report_section(run, "B2", "\n".join(lines))
+
+
+def _write_b_report_distance(
+    run: Path,
+    status: Dict[str, Any],
+    paired_rows: Sequence[Dict[str, Any]],
+    state_rows: Sequence[Dict[str, Any]],
+    noise: Dict[str, Any],
+) -> None:
+    lines = [
+        "### B3 · 五档距离与逐层逐头偏差",
+        f"- 计数: cases={status['counts']['actual_cases']}，group_records={status['counts']['actual_group_records']}，"
+        f"state_records={status['counts']['actual_state_records']}；状态: **{status['status']}**",
+        f"- 冻结噪声 τKL={_fmt(noise['tau_kl'])}；d=0 跨长度超噪任务数: {len(status['cross_length_d0_affected'])}",
+        "",
+        "| 距离 | 语义 | B KL 中位 | C KL 中位 | D KL 中位 | GDN rel 中位 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for d in status["distances"]:
+        for kind in Bcases.MATRIX_KINDS:
+            rows = [r for r in paired_rows if int(r["d"]) == d and r["kind"] == kind]
+            gdn = [
+                r["rel"]
+                for r in state_rows
+                if int(r["distance"]) == d and r["kind"] == kind and r["channel"] == "gdn"
+            ]
+            if not rows:
+                continue
+            lines.append(
+                f"| {d} | {kind} | {_fmt(statistics.median([r['kl_B'] for r in rows]))} | "
+                f"{_fmt(statistics.median([r['kl_C'] for r in rows]))} | "
+                f"{_fmt(statistics.median([r['kl_D'] for r in rows]))} | {_fmt(statistics.median(gdn))} |"
+            )
+    lines += [
+        "",
+        "- 说明: 距离扫描仅测量前缀证据固定时旧循环状态与中性后缀 KV 的影响，不能直接推断新证据位于后缀时的残留，"
+        "也不能与矩阵拼成一条曲线；层头偏差大小仅用于筛选候选，不证明修复收益。",
+    ]
+    U.update_report_section(run, "B3", "\n".join(lines))
