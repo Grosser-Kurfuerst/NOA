@@ -6,12 +6,14 @@
 
 - **项目定位**：面向推理级 KV/State 复用的独立 Go 上下文与记忆编排服务（*Near-Inference On-Demand Assembler*）。
 - **三仓库边界**：
-  - `noa`（本仓库）：上下文编排、协议网关、可插拔 `ContextSource`、薄 Agent 适配器与轨迹压测套件。
+  - `noa`（本仓库）：上下文编排、协议网关、可插拔 `ContextSource`、薄 Agent 适配器、轨迹压测套件与 R0 预研。
   - `yuuka`（同级推理引擎仓库）：保持纯净运行时，只负责底层算力与混合状态缓存原语，不掺杂业务语义。
   - `kei-plugin-agent`（既有群聊插件）：前阶段保持不动，Phase 4 再作为客户端接入。
 - **单仓布局约束**：
   - 根目录为 Go 模块（`cmd/noa/`、`internal/`、`bench/`、`docs/`）；
   - TypeScript 适配代码及 `package.json` 全部收敛在 `adapters/pi-extension/` 目录内，不污染仓库根目录。
+  - R0 的 Python 源码、测试、配置、依赖声明与锁文件、辅助脚本统一放在 `research/`，与 `docs/r0/` 共用本仓库的 Git 历史。Go 服务的构建和运行不依赖 Python。
+- **R0 开发与执行**：只在本地 `research/` 修改源码和配置，单向同步至指定 AI 容器的 `~/noa-research/`。依赖安装、模型与数据下载、测试和实验均在容器中执行。虚拟环境、上游检出、权重、数据集和原始运行产物留在容器，核验后的结论写回 `docs/r0/`。操作与验收见 [R0-A](docs/r0/phase-a.md)。
 
 ## 2. 工程与代码约定
 
