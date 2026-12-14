@@ -677,7 +677,6 @@ def measure_timing(
                 "repeats": repeats,
             }
         )
-    del snap
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return rows
