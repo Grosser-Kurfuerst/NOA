@@ -1,0 +1,15 @@
+[project]
+name = "noa-r0"
+version = "0.1.0"
+description = "NOA R0 pre-research: history-deletion dual-channel experiments"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch==2.10.0+rocm7.1",
+    "transformers==5.12.0",
+    "accelerate",
+    "pyyaml",
+    "pandas",
+    "lingua-language-detector",
+    "safetensors",
+    "pyarrow",
+]

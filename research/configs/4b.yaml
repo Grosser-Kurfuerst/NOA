@@ -1,0 +1,6 @@
+name: qwen35-4b
+hf_id: models/qwen35-4b
+dtype: bfloat16
+device_map: "cuda:0"
+trust_remote_code: false
+query_feed: tokenwise
