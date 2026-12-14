@@ -561,7 +561,8 @@ def check_empty_deletion(
 ) -> Dict[str, Any]:
     """空删除（Δ=0）：不旋转、逐位复制，四组输出一致。"""
     rows = []
-    for case in smoke[:3]:
+    for json_case in smoke[:3]:
+        case = Bcases.from_json_row(json_case)
         P, S, Q = case["prefix_ids"], case["suffix_ids"], case["query_ids"]
         edited_ids = torch.cat([P, S])
         live = R.prefill(model, edited_ids)
@@ -724,17 +725,19 @@ def check_cross_length(
 @torch.inference_mode()
 def check_same_text_chunking(
     model,
-    all_cases: Sequence[Dict[str, Any]],
+    all_matrix: Sequence[Dict[str, Any]],
+    all_distance: Sequence[Dict[str, Any]],
     rope: R.RopeSpec,
     info: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
     """相同文本分块对照：整段计算 vs 留最后 1 个 Token 单步接续。"""
-    by_id = {c["case_id"]: c for c in all_cases}
+    by_id = {c["case_id"]: c for c in all_matrix}
+    dist_by_id = {c["case_id"]: c for c in all_distance}
     samples: List[Tuple[str, Dict[str, Any]]] = []
     for task_idx in (0, 1):
         for kind in Bcases.MATRIX_KINDS:
             samples.append(("matrix", by_id[f"m{task_idx:02d}-{kind}-dx256-p512"]))
-            samples.append(("distance", by_id[f"dist-t{task_idx:02d}-{kind}-d4096"]))
+            samples.append(("distance", dist_by_id[f"dist-t{task_idx:02d}-{kind}-d4096"]))
     obs: List[Dict[str, Any]] = []
     for design, json_case in samples:
         case = Bcases.from_json_row(json_case)
@@ -846,7 +849,7 @@ def build_noise(
     """冻结 τKL 与逐头 τH（含分母过小的不可判定标记）。"""
     kl_values: List[float] = [TAU_KL_FLOOR]
     for row in no_edit_obs:
-        kl_values.append(float(row["kl"]))
+        kl_values.append(float(row["kl"] if "kl" in row else row["kl_vs_A"]))
     for row in cross_checks["cases"]:
         kl_values.append(float(row["ab_kl"]))
         kl_values.append(float(row["cd_kl"]))
@@ -1164,7 +1167,14 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
                 "total_s": outcome["total_s"],
             }
         )
-        no_edit_obs.append({"case_id": case["case_id"], **outcome["no_edit"]})
+        no_edit_obs.append(
+            {
+                "case_id": case["case_id"],
+                "kl": outcome["no_edit"]["kl_vs_A"],
+                "max_abs_diff": outcome["no_edit"]["max_abs_diff"],
+                "top1_mismatch": outcome["no_edit"]["top1_mismatch"],
+            }
+        )
     smoke_seconds = time.perf_counter() - t_batch
 
     if len(group_rows) != 80 or len({(r["case_id"], r["group"]) for r in group_rows}) != 80:
@@ -1176,7 +1186,8 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
     chunk_lengths = pre["checks"].get("chunked", {}).get("validated", [])
     fork_checks = check_zero_distance_fork(model, all_cases, rope, info, chunk_lengths)
     cross_checks = check_cross_length(model, all_cases, rope, info)
-    chunk_obs = check_same_text_chunking(model, all_cases, rope, info)
+    distance_seed_cases = Bcases.distance_cases(tok, seed=seed)
+    chunk_obs = check_same_text_chunking(model, all_cases, distance_seed_cases, rope, info)
     order_swap = check_order_swap(model, smoke, outcomes, rope, info)
     state_stats_s = measure_state_stats_seconds(model, smoke, rope, info)
 
