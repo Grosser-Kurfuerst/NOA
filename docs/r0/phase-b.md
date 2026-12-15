@@ -10,7 +10,7 @@
 | --- | --- |
 | `noa_r0/cases.py` | 生成受控样本，验证整串分词与删除边界，保存可回放的 JSONL。C 复用同一校验器。 |
 | `noa_r0/edit.py` | 实现 `drop_kv(old, start, end)` 和原生旋转对照。只返回新的 KV 通道，不修改原快照。 |
-| `noa_r0/measure.py` | 实现 `run_case(case)`、四组配对比较、逐头归约与结果写出。复用 A 的 prefill、snapshot、restore、probe。 |
+| `noa_r0/measure.py` | 实现 `execute_case`（[research/noa_r0/measure.py:536](../../research/noa_r0/measure.py#L536)）、四组配对比较、逐头归约与结果写出。复用 A 的 prefill、snapshot、restore、probe。 |
 | `tests/test_b.py` | 小张量、边界、异常、已知指标和分组测试。实际模型验收通过 smoke 命令完成。 |
 
 **统一样本格式**　每行包含 `task_id, case_id, split, kind, prefix_ids, removed_ids, suffix_ids, query_ids, gold, stale, source`。四段为一维整数数组，分别记作 P、X、S、Q。按原始历史的零基半开区间删除 `[len(P), len(P)+len(X))`，记录实际删除长度 Δ 和后缀距离 d。gold 是可判分的字符串，stale 是被撤销值，EVICT 设为 null。source 记录模板版本、种子或轨迹引用。B 均标为 explore，每个 case_id 唯一，同一任务变体共用 task_id。
@@ -108,3 +108,5 @@ BASH
 主指标使用问题末尾全词表 `KL(A‖g)`，先求 FP32 log_softmax，再求 `sum(exp(logpA) × (logpA−logpg))`。辅助指标用 Top-1 不一致记 1，否则 0。每种误差 E 独立计算 `B−A`、`C−A`、`D−A` 及 `I=D−B−C+A`，这里字母指对应组的 E。用四个误差 `0, 0.1, 0.2, 0.5` 验证 I=0.2，再测相同分布 KL 为零及交换 B/C 后 I 不变。
 
 **完成条件**　三批计数、数值和配对检查全部通过，交给 C 固定的样本接口、指标代码和待验证假设。输出偏差随距离变化只能提出窗口候选，层头偏差不能证明修复收益。若各任务规律不一致，保留负例并继续真实轨迹验证。
+
+本轮 B2/B3 的结果与限制见[总体方案](overview.md)。[新增的加性诊断](supplement.md)从 C 开始采集，B 的源码校验、列定义、阈值和既有结果保持冻结。已保存的 KL 和首选 Token 无法还原四组完整分布。
