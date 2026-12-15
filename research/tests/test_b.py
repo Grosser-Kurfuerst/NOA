@@ -1315,6 +1315,33 @@ class TestBatchLogic(unittest.TestCase):
             self.assertAlmostEqual(pair["kl_D_median"], 0.4 - 0.5, places=9)
             self.assertEqual(pair["paired_evict_gt_retract_count"], 1)
 
+    def test_b2_ties_match_csv_and_report(self):
+        rows = [
+            self._paired_row("e1", "EVICT", 0.1, 0.1, 0.2),
+            self._paired_row("e2", "EVICT", 0.0, 0.0, 0.0, task="t01"),
+            self._paired_row("r1", "RETRACT", 0.2, 0.1, 0.3),
+            self._paired_row("r2", "RETRACT", 0.1, 0.2, 0.3, task="t01"),
+            self._paired_row("r3", "RETRACT", 0.2, 0.2, 0.3, task="t02"),
+        ]
+        status = {"status": "pass", "strata": {}, "counts": {
+            "actual_cases": 5, "actual_group_records": 20, "window_diagnostic_rows": 0,
+        }}
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            columns, summary = Bm._summarize_paired(rows)
+            U.write_csv(run / "summary.csv", summary, columns)
+            Bm._write_b_report_full(run, status, rows, [], {"tau_kl": 0.01})
+            by_slice = {r["slice"]: r for r in Bm._read_csv_dicts(run / "summary.csv")}
+            report = (run / "report.md").read_text().splitlines()
+            self.assertTrue(any("B=C 样本" in line for line in report))
+            for kind, expected in (("EVICT", (0, 0, 2)), ("RETRACT", (1, 1, 1))):
+                line = next(line for line in report if line.startswith(f"| {kind} |"))
+                self.assertEqual(tuple(map(int, line.strip("|").split("|")[-3:])), expected)
+                row = by_slice[f"kind={kind}"]
+                counts = tuple(int(row[k]) for k in ("b_gt_c_count", "c_gt_b_count", "b_eq_c_count"))
+                self.assertEqual(counts, expected)
+                self.assertEqual(sum(counts), int(row["n"]))
+
     def test_b_report_writers(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)

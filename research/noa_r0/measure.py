@@ -1482,6 +1482,16 @@ def update_budget_from_smoke(
     }
 
 
+def _bc_counts(rows: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    """用未舍入的 KL 比较 B、C，平局单列。"""
+    pairs = [(float(r["kl_B"]), float(r["kl_C"])) for r in rows]
+    return {
+        "b_gt_c_count": sum(b > c for b, c in pairs),
+        "c_gt_b_count": sum(c > b for b, c in pairs),
+        "b_eq_c_count": sum(b == c for b, c in pairs),
+    }
+
+
 def _summarize_paired(paired_rows: Sequence[Dict[str, Any]]) -> Tuple[List[str], List[Dict[str, Any]]]:
     """按语义汇总样本数、均值、中位数与反例计数；并按 (任务, Δ, 位置) 配对比较两类语义。"""
     columns = [
@@ -1500,6 +1510,7 @@ def _summarize_paired(paired_rows: Sequence[Dict[str, Any]]) -> Tuple[List[str],
         "interaction_median",
         "b_gt_c_count",
         "c_gt_b_count",
+        "b_eq_c_count",
         "interaction_pos_count",
         "interaction_neg_count",
         "paired_retract_minus_evict_median",
@@ -1527,8 +1538,7 @@ def _summarize_paired(paired_rows: Sequence[Dict[str, Any]]) -> Tuple[List[str],
                 "joint_increment_median": statistics.median(vals("joint_increment")),
                 "interaction_mean": statistics.fmean(vals("interaction")),
                 "interaction_median": statistics.median(vals("interaction")),
-                "b_gt_c_count": sum(1 for r in sub if float(r["kl_B"]) > float(r["kl_C"])),
-                "c_gt_b_count": sum(1 for r in sub if float(r["kl_C"]) > float(r["kl_B"])),
+                **_bc_counts(sub),
                 "interaction_pos_count": sum(1 for r in sub if float(r["interaction"]) > 0),
                 "interaction_neg_count": sum(1 for r in sub if float(r["interaction"]) < 0),
                 "paired_retract_minus_evict_median": "",
@@ -2449,15 +2459,16 @@ def _write_b_report_full(
         f"window_rows={status['counts']['window_diagnostic_rows']}；状态: **{status['status']}**",
         f"- 分层: {status['strata']}",
         "",
-        "| 语义 | 样本数 | B KL 中位 | C KL 中位 | D KL 中位 | I 中位 | B>C 样本 | C>B 样本 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| 语义 | 样本数 | B KL 中位 | C KL 中位 | D KL 中位 | I 中位 | B>C 样本 | C>B 样本 | B=C 样本 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for kind in Bcases.MATRIX_KINDS:
         rows = [r for r in paired_rows if r["kind"] == kind]
-        b_gt_c = sum(1 for r in rows if r["kl_B"] > r["kl_C"])
+        counts = _bc_counts(rows)
         lines.append(
             f"| {kind} | {len(rows)} | {_fmt(med(rows, 'kl_B'))} | {_fmt(med(rows, 'kl_C'))} | "
-            f"{_fmt(med(rows, 'kl_D'))} | {_fmt(med(rows, 'interaction'))} | {b_gt_c} | {len(rows) - b_gt_c} |"
+            f"{_fmt(med(rows, 'kl_D'))} | {_fmt(med(rows, 'interaction'))} | "
+            f"{counts['b_gt_c_count']} | {counts['c_gt_b_count']} | {counts['b_eq_c_count']} |"
         )
     lines += [
         "",
