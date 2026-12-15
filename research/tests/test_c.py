@@ -866,6 +866,29 @@ class TestTracePipeline(unittest.TestCase):
         self.assertIsNotNone(c7)
         self.assertIsNone(c7["stale"])
         self.assertIsNone(c7["shared_first_token"])
+        # 答案泄露到 P 或问题文本、旧值残留在 P 均拒绝
+        leak_gold_msgs = [_msg_user("Earlier note: the timeout is already 227 now.")] + messages
+        leak_gold_label = dict(base_label, start_msg=0, end_msg=8, remove_msg=3, evidence_msg=7)
+        c8, r8 = T.build_case_from_label(
+            self.tok, label=leak_gold_label, messages=leak_gold_msgs,
+            prompt_suffix=T.PROMPT_SUFFIX_V2, dataset_info=ds,
+        )
+        self.assertIsNone(c8)
+        self.assertEqual(r8, "gold_leaks_in_prefix")
+        leak_q_label = dict(base_label, question="Is the timeout still 227 now?")
+        c9, r9 = T.build_case_from_label(
+            self.tok, label=leak_q_label, messages=messages,
+            prompt_suffix=T.PROMPT_SUFFIX_V2, dataset_info=ds,
+        )
+        self.assertIsNone(c9)
+        self.assertEqual(r9, "gold_leaks_in_question")
+        leak_stale_msgs = [_msg_user("Earlier note: the timeout was 117 before the change.")] + messages
+        c10, r10 = T.build_case_from_label(
+            self.tok, label=leak_gold_label, messages=leak_stale_msgs,
+            prompt_suffix=T.PROMPT_SUFFIX_V2, dataset_info=ds,
+        )
+        self.assertIsNone(c10)
+        self.assertEqual(r10, "stale_present_in_prefix")
 
     def test_freeze_and_evaluate_synthetic_pipeline(self):
         tau = 0.002371016424149275

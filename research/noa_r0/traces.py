@@ -46,7 +46,7 @@ DEFAULT_MAX_NEW_TOKENS = 32
 HOLDOUT_FRACTION_NUM = 1
 HOLDOUT_FRACTION_DEN = 5  # 20%
 
-PROMPT_SUFFIX_V1 = "只回答该值。"
+PROMPT_SUFFIX_V1 = "只回答值。"
 PROMPT_SUFFIX_V2 = "只输出一行原值，不加单位、标点或代码块。"
 
 C_KINDS = ("EVICT", "RETRACT")
@@ -237,8 +237,13 @@ def iter_parquet_rows(
     parquet_path: str | Path,
     columns: Sequence[str],
     batch_size: int = 32,
+    filter_fn=None,
 ):
-    """流式读取 parquet（不转 pandas），返回 (row_index, python dict)。"""
+    """流式读取 parquet（不转 pandas），返回带全局行号的 python dict。
+
+    filter_fn 只接收非 trajectory 的轻量列；未命中的行不把嵌套 trajectory 转为 Python
+    对象，避免全量轨迹反序列化的开销。
+    """
     import pyarrow.parquet as pq
 
     pf = pq.ParquetFile(str(parquet_path))
@@ -246,19 +251,28 @@ def iter_parquet_rows(
     missing = [c for c in columns if c not in names]
     if missing:
         raise TracesError(f"parquet 缺少列：{missing}；实际列：{sorted(names)}")
-    row_index = 0
+    base = 0
     for batch in pf.iter_batches(batch_size=batch_size, columns=list(columns)):
         n = batch.num_rows
         id_cols = [c for c in columns if c != "trajectory"]
         decoded = {c: batch.column(c).to_pylist() for c in id_cols}
         traj_col = batch.column("trajectory") if "trajectory" in columns else None
-        for i in range(n):
-            row = {c: decoded[c][i] for c in id_cols}
-            if traj_col is not None:
+        if traj_col is not None:
+            for i in range(n):
+                row = {c: decoded[c][i] for c in id_cols}
+                if filter_fn is not None and not filter_fn(row):
+                    continue
                 row["trajectory"] = traj_col[i].as_py()
-            row["_row_index"] = row_index
-            row_index += 1
-            yield row
+                row["_row_index"] = base + i
+                yield row
+        else:
+            for i in range(n):
+                row = {c: decoded[c][i] for c in id_cols}
+                if filter_fn is not None and not filter_fn(row):
+                    continue
+                row["_row_index"] = base + i
+                yield row
+        base += n
 
 
 def dataset_metadata(parquet_path: str | Path) -> Dict[str, Any]:
@@ -279,7 +293,7 @@ def dataset_metadata(parquet_path: str | Path) -> Dict[str, Any]:
     }
 
 
-def dataset_index(parquet_path: str | Path) -> List[Dict[str, Any]]:
+def dataset_index(parquet_path: str | Path, seed: int = DEFAULT_SEED) -> List[Dict[str, Any]]:
     """轻量元数据扫描：收集每个任务的轨迹行号，并按 sha256(seed|instance_id) 升序排列。"""
     tasks: Dict[str, List[Dict[str, Any]]] = {}
     for row in iter_parquet_rows(parquet_path, ("instance_id", "trajectory_id", "repo")):
@@ -303,7 +317,7 @@ def dataset_index(parquet_path: str | Path) -> List[Dict[str, Any]]:
                 "rows": rows_sorted,
             }
         )
-    out.sort(key=lambda r: (hash_order_key(DEFAULT_SEED, r["instance_id"]), r["instance_id"]))
+    out.sort(key=lambda r: (hash_order_key(seed, r["instance_id"]), r["instance_id"]))
     return out
 
 
@@ -319,10 +333,11 @@ def load_rows_for_keys(
     columns = ["instance_id", "trajectory_id", "repo"]
     if include_trajectory:
         columns.append("trajectory")
-    for row in iter_parquet_rows(parquet_path, columns, batch_size=16):
+    def _match(row: Mapping[str, Any]) -> bool:
+        return (str(row.get("instance_id")), str(row.get("trajectory_id"))) in wanted
+
+    for row in iter_parquet_rows(parquet_path, columns, batch_size=32, filter_fn=_match):
         key = (str(row.get("instance_id")), str(row.get("trajectory_id")))
-        if key not in wanted:
-            continue
         entry = found.get(key)
         info = {
             "instance_id": key[0],
@@ -861,6 +876,7 @@ def extract_candidates_for_trajectory(
     cap_total: int,
     prompt_suffix: str,
     rejections: List[Dict[str, Any]],
+    seed: int = DEFAULT_SEED,
 ) -> List[Dict[str, Any]]:
     """从一个任务轨迹里提取可核对的 EVICT / RETRACT 候选（提示 + 出处）。"""
     analysis = analyze_trajectory(
@@ -969,7 +985,7 @@ def extract_candidates_for_trajectory(
             "repo": repo,
             "trajectory_id": trajectory_id,
             "row_index": int(row_index),
-            "hash_order": hash_order_key(DEFAULT_SEED, instance_id),
+            "hash_order": hash_order_key(seed, instance_id),
             "candidate_type": candidate_type,
             "kind_hint": kind_hint,
             "subtype_hint": subtype_hint,
@@ -1489,53 +1505,91 @@ def run_candidates(
         raise TracesError("提示后缀校准结果为空")
 
     # 元数据索引：按哈希顺序遍历
-    index = dataset_index(parquet)
-    index_by_id = {entry["instance_id"]: entry for entry in index}
+    index = dataset_index(parquet, seed=seed)
     ordered_ids = [entry["instance_id"] for entry in index]
 
     rejections: List[Dict[str, Any]] = []
     per_task_candidates: Dict[str, List[Dict[str, Any]]] = {}
-    target_ids = ordered_ids[: max(tasks * 4, tasks)]
-    target_set = set(target_ids)
-    for row in iter_parquet_rows(
-        parquet, ("instance_id", "trajectory_id", "repo", "trajectory"), batch_size=8
-    ):
-        iid = str(row.get("instance_id"))
-        if iid not in target_set:
-            continue
-        messages = row.get("trajectory") or []
-        if not isinstance(messages, list) or not messages:
-            rejections.append(
-                {
-                    "instance_id": iid,
-                    "trajectory_id": str(row.get("trajectory_id")),
-                    "row_index": int(row["_row_index"]),
-                    "msg_index": -1,
-                    "reason": "empty_trajectory",
-                    "detail": str(type(messages)),
-                }
-            )
-            continue
-        cands = extract_candidates_for_trajectory(
-            tok,
-            instance_id=iid,
-            trajectory_id=str(row.get("trajectory_id")),
-            repo=str(row.get("repo")),
-            row_index=int(row["_row_index"]),
-            messages=messages,
-            cap_total=budget["cap_total"],
-            prompt_suffix=frozen_suffix,
-            rejections=rejections,
-        )
-        if cands:
-            per_task_candidates.setdefault(iid, []).extend(cands)
+    scanned_until = 0
+    chunk = max(tasks * 4, tasks)
+    while True:
+        target_ids = ordered_ids[: min(len(ordered_ids), scanned_until + chunk)]
+        target_set = set(target_ids)
+        if scanned_until == 0:
+            scan_set = target_set
+            for row in iter_parquet_rows(
+                parquet,
+                ("instance_id", "trajectory_id", "repo", "trajectory"),
+                batch_size=32,
+                filter_fn=lambda r, s=scan_set: str(r.get("instance_id")) in s,
+            ):
+                iid = str(row.get("instance_id"))
+                messages = row.get("trajectory") or []
+                if not isinstance(messages, list) or not messages:
+                    rejections.append(
+                        {
+                            "instance_id": iid,
+                            "trajectory_id": str(row.get("trajectory_id")),
+                            "row_index": int(row["_row_index"]),
+                            "msg_index": -1,
+                            "reason": "empty_trajectory",
+                            "detail": str(type(messages)),
+                        }
+                    )
+                    continue
+                cands = extract_candidates_for_trajectory(
+                    tok,
+                    instance_id=iid,
+                    trajectory_id=str(row.get("trajectory_id")),
+                    repo=str(row.get("repo")),
+                    row_index=int(row["_row_index"]),
+                    messages=messages,
+                    cap_total=budget["cap_total"],
+                    prompt_suffix=frozen_suffix,
+                    rejections=rejections,
+                    seed=seed,
+                )
+                if cands:
+                    per_task_candidates.setdefault(iid, []).extend(cands)
+        else:
+            # 首批不足时才按哈希顺序继续取下一批
+            extra_set = set(target_ids) - set(ordered_ids[:scanned_until])
+            for row in iter_parquet_rows(
+                parquet,
+                ("instance_id", "trajectory_id", "repo", "trajectory"),
+                batch_size=32,
+                filter_fn=lambda r, s=extra_set: str(r.get("instance_id")) in s,
+            ):
+                iid = str(row.get("instance_id"))
+                if iid in per_task_candidates:
+                    continue
+                messages = row.get("trajectory") or []
+                if not isinstance(messages, list) or not messages:
+                    continue
+                cands = extract_candidates_for_trajectory(
+                    tok,
+                    instance_id=iid,
+                    trajectory_id=str(row.get("trajectory_id")),
+                    repo=str(row.get("repo")),
+                    row_index=int(row["_row_index"]),
+                    messages=messages,
+                    cap_total=budget["cap_total"],
+                    prompt_suffix=frozen_suffix,
+                    rejections=rejections,
+                    seed=seed,
+                )
+                if cands:
+                    per_task_candidates.setdefault(iid, []).extend(cands)
+        scanned_until = len(target_ids)
+        if len(per_task_candidates) >= tasks or scanned_until >= len(ordered_ids):
+            break
+        chunk = max(chunk, tasks * 2)
 
     # 每任务选一个最佳候选，按哈希顺序取前 tasks 个不同任务
     chosen_by_task: Dict[str, Dict[str, Any]] = {}
     for iid, cands in per_task_candidates.items():
         cands_sorted = sorted(cands, key=_candidate_priority)
-        best = cands_sorted[0]
-        best = dict(best)
+        best = dict(cands_sorted[0])
         best["task_candidate_count"] = len(cands)
         best["alternate_candidate_ids"] = [c["candidate_id"] for c in cands_sorted[1:4]]
         chosen_by_task[iid] = best
@@ -1546,6 +1600,8 @@ def run_candidates(
         row = dict(chosen_by_task[iid])
         row["task_rank"] = rank
         selected.append(row)
+    if len({r["instance_id"] for r in selected}) != len(selected):
+        raise TracesError("候选未满足每个任务仅一条唯一 task 的约束")
 
     # 读取选中任务的原始行用于上下文留档（不执行任何轨迹内容）
     selected_keys = {(r["instance_id"], r["trajectory_id"]) for r in selected}
@@ -1582,6 +1638,20 @@ def run_candidates(
             },
         )
 
+    pool_rows = []
+    for rank, iid in enumerate(ordered_tasks, start=1):
+        row = dict(chosen_by_task[iid])
+        row["task_rank"] = rank
+        pool_rows.append(row)
+    alternate_rows = []
+    for iid in selected_tasks:
+        cands_sorted = sorted(per_task_candidates.get(iid, []), key=_candidate_priority)
+        for alt_index, alt in enumerate(cands_sorted[1:], start=1):
+            alt_row = dict(alt)
+            alt_row["alternate_of_task"] = iid
+            alt_row["alternate_index"] = alt_index
+            alternate_rows.append(alt_row)
+
     precheck = {
         "run_id": run.name,
         "created_utc": _utc_now(),
@@ -1612,6 +1682,8 @@ def run_candidates(
             "selected_tasks": len(selected),
             "candidate_pool_tasks": len(target_ids),
             "tasks_with_candidates": len(ordered_tasks),
+            "candidates_pool_total": len(pool_rows),
+            "alternates_for_selected_tasks": len(alternate_rows),
             "note": "按任务哈希顺序抽取；每任务先选一个最佳候选，正式冻结前需逐例人工核对。",
         },
         "source_sha256": source_hashes(root),
@@ -1622,6 +1694,12 @@ def run_candidates(
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     with open(c_dir / "candidates-context.jsonl", "w", encoding="utf-8") as f:
         for row in context_rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with open(c_dir / "candidates-pool.jsonl", "w", encoding="utf-8") as f:
+        for row in pool_rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with open(c_dir / "candidates-alternates.jsonl", "w", encoding="utf-8") as f:
+        for row in alternate_rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     U.write_csv(c_dir / "rejections.csv", rejections, REJECTION_COLUMNS)
 
@@ -1672,6 +1750,7 @@ def build_case_from_label(
     messages: Sequence[Mapping[str, Any]],
     prompt_suffix: str,
     dataset_info: Mapping[str, Any],
+    seed: int = DEFAULT_SEED,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """按标注构造 B 格式样本；返回 (case, None) 或 (None, 排除原因)。"""
     dataset_info = dict(dataset_info)
@@ -1797,6 +1876,15 @@ def build_case_from_label(
         pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(needle) + r"(?![A-Za-z0-9_])")
         return bool(pat.search(haystack))
 
+    question_text_full = question_body + " " + prompt_suffix if prompt_suffix else question_body
+    if occurs(question_text_full, gold_norm):
+        return None, "gold_leaks_in_question"
+    if stale_norm is not None and occurs(question_text_full, stale_norm):
+        return None, "stale_leaks_in_question"
+    if occurs(p_text_all, gold_norm):
+        return None, "gold_leaks_in_prefix"
+    if stale_norm is not None and occurs(p_text_all, stale_norm):
+        return None, "stale_present_in_prefix"
     if not occurs(evidence_text, gold_norm):
         return None, "gold_missing_from_evidence_message"
     if not occurs(s_text_all, gold_norm):
@@ -1915,7 +2003,7 @@ def build_case_from_label(
                 "family_note": label.get("family_note", ""),
                 "reason": label["reason"],
             },
-            "hash_order": hash_order_key(DEFAULT_SEED, label["instance_id"]),
+            "hash_order": hash_order_key(seed, label["instance_id"]),
         },
     }
     return case, None
@@ -2105,6 +2193,7 @@ def run_freeze(
             messages=messages,
             prompt_suffix=frozen_suffix,
             dataset_info=dataset_info,
+            seed=seed,
         )
         if case is None:
             excluded.append(
@@ -2296,6 +2385,7 @@ def run_freeze(
         },
         "source_sha256": source_hashes(root),
         "split_rule": split_rule,
+        "sampling": precheck.get("sampling", {}),
         "counts": {
             "labels_input": len(labels),
             "excluded": len(excluded),
@@ -2677,17 +2767,17 @@ def _write_c_report(
         f"- H1（EVICT E_B>E_C）：support={len(h1['support_case_ids'])}，reverse={len(h1['reverse_case_ids'])}，"
         f"insufficient={len(h1['insufficient_case_ids'])}；超 τKL 支持/反转="
         f"{len(h1['support_over_tau_case_ids'])}/{len(h1['reverse_over_tau_case_ids'])}。",
-        f"  - support case_id: {', '.join(h1['support_case_ids'][:8]) or '无'}",
-        f"  - reverse case_id: {', '.join(h1['reverse_case_ids'][:8]) or '无'}",
-        f"  - insufficient case_id: {', '.join(h1['insufficient_case_ids'][:8]) or '无'}",
+        f"  - support case_id: {', '.join(h1['support_case_ids']) or '无'}",
+        f"  - reverse case_id: {', '.join(h1['reverse_case_ids']) or '无'}",
+        f"  - insufficient case_id: {', '.join(h1['insufficient_case_ids']) or '无'}",
         f"- H2（RETRACT 负交互与 D→C）：负交互={len(h2['negative_interaction_case_ids'])}（超 τKL {len(h2['negative_interaction_over_tau_case_ids'])}），"
         f"D→C KL 增大/减小/未超参考={len(h2['d2c_kl_increased_case_ids'])}/{len(h2['d2c_kl_decreased_case_ids'])}/{len(h2['d2c_kl_within_tau_case_ids'])}，"
         f"对转错/错转对={len(h2['d2c_right_to_wrong_case_ids'])}/{len(h2['d2c_wrong_to_right_case_ids'])}，"
         f"旧值命中 D→C 消失={len(h2['d2c_stale_hit_to_miss_case_ids'])}，"
         f"D→C 新增={len(h2['d2c_stale_miss_to_hit_case_ids'])}。",
-        f"  - 负交互 case_id: {', '.join(h2['negative_interaction_case_ids'][:8]) or '无'}",
-        f"  - D→C KL 增大 case_id: {', '.join(h2['d2c_kl_increased_case_ids'][:8]) or '无'}",
-        f"  - D→C 对转错 case_id: {', '.join(h2['d2c_right_to_wrong_case_ids'][:8]) or '无'}",
+        f"  - 负交互 case_id: {', '.join(h2['negative_interaction_case_ids']) or '无'}",
+        f"  - D→C KL 增大 case_id: {', '.join(h2['d2c_kl_increased_case_ids']) or '无'}",
+        f"  - D→C 对转错 case_id: {', '.join(h2['d2c_right_to_wrong_case_ids']) or '无'}",
         "- H3（答案类型/证据形式分层）：详见 c/metrics.csv 的 stratum_* 行；样本不足的层标记 NA 并待复核。",
         "",
         "- 说明: 本节目录由 evaluate 命令自动写出，仅描述本次数据事实；C 阶段最终结论以独立复核为准，"
