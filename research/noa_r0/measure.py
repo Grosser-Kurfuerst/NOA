@@ -311,12 +311,20 @@ def validate_b1(run: Path, research_root: Path, pre: Dict[str, Any]) -> Dict[str
         or float(tau_kl) < TAU_KL_FLOOR
     ):
         raise PreflightError("B1 冻结噪声 tau_kl 与 status 记录不一致或非有限值")
-    # 原始逐头观测文件（若存在记录则核验）
-    for raw in noise.get("raw_head_observations", []):
+    # 逐头原始观测文件必选：存在且哈希一致
+    raw_entries = noise.get("raw_head_observations") or []
+    if not raw_entries:
+        raise PreflightError("B1 noise.json 缺少逐头原始观测记录（raw_head_observations）")
+    sources_seen = set()
+    for raw in raw_entries:
         rel = raw.get("path")
         if not rel or not (run / rel).exists():
             raise PreflightError(f"B1 逐头原始观测缺失：{rel}")
         _verify_recorded_sha(run / rel, raw.get("sha256"), f"{rel}（在 noise.json 中记录）")
+        sources_seen.add(raw.get("source"))
+    missing_sources = {"same_text_chunking", "no_edit_restore"} - sources_seen
+    if missing_sources:
+        raise PreflightError(f"B1 逐头原始观测来源不完整：缺少 {sorted(missing_sources)}")
     cases = U.read_jsonl(d / "cases.jsonl")
     if len(cases) != B1_EXPECTED_CASES or len({c.get("case_id") for c in cases}) != B1_EXPECTED_CASES:
         raise PreflightError(f"b/smoke/cases.jsonl 数量或唯一性异常：{len(cases)}")
@@ -532,6 +540,7 @@ def execute_case(
     *,
     order: Sequence[str] = GROUPS,
     want_state_stats: bool = False,
+    want_no_edit_heads: bool = False,
     window_ws: Sequence[int] = (),
     no_edit_live: bool = False,
     check_snapshot_immutability: bool = True,
@@ -595,6 +604,7 @@ def execute_case(
     restore_s: Dict[str, float] = {}
     probe_s: Dict[str, float] = {}
     question_starts: Dict[str, int] = {}
+    no_edit_head_stats: Optional[List[Dict[str, Any]]] = None
     for group in order:
         kv_src, rec_src = group_channels(group, old, drop, exact)
         t0 = time.perf_counter()
@@ -603,6 +613,24 @@ def execute_case(
         q_start = R.kv_length(live)
         if q_start != expected_start:
             raise RuntimeError(f"{case_id} 组 {group}: 问题起始位置 {q_start} != {expected_start}")
+        if want_no_edit_heads and group == "A" and no_edit_head_stats is None:
+            # 无编辑恢复的实际逐头比较：A 组恢复后的 GDN 状态 vs exact 快照（无需额外前向）
+            restored_snap = R.snapshot(live)
+            rows = head_state_stats(restored_snap, exact, info)
+            no_edit_head_stats = [
+                {
+                    "case_id": case_id,
+                    "source": "no_edit_restore",
+                    "layer": row["layer"],
+                    "head": row["head"],
+                    "num": row["num"],
+                    "den": row["den"],
+                    "rel": row["rel"],
+                }
+                for row in rows
+                if row["channel"] == "gdn"
+            ]
+            del restored_snap
         t0 = time.perf_counter()
         logits, after = R.probe(model, live, Q, "tokenwise")
         probe_s[group] = time.perf_counter() - t0
@@ -692,6 +720,7 @@ def execute_case(
         "total_s": total_s,
         "drop_stats": drop_stats,
         "state_stats": stats_rows,
+        "no_edit_head_stats": no_edit_head_stats,
         "window": windows,
         "no_edit": no_edit,
     }
@@ -1048,90 +1077,249 @@ def measure_state_stats_seconds(
 
 
 # --------------------------------------------------------------------------- 噪声标定
-def build_noise(
-    no_edit_obs: Sequence[Dict[str, Any]],
-    cross_checks: Dict[str, Any],
-    chunk_obs: Sequence[Dict[str, Any]],
-    rec_layers: Sequence[int],
-    n_heads: int = 32,
-) -> Dict[str, Any]:
-    """冻结 τKL 与逐头 τH（含分母过小的不可判定标记）。"""
-    kl_values: List[float] = [TAU_KL_FLOOR]
-    for row in no_edit_obs:
-        kl_values.append(float(row["kl"] if "kl" in row else row["kl_vs_A"]))
-    for row in cross_checks["cases"]:
-        kl_values.append(float(row["ab_kl"]))
-        kl_values.append(float(row["cd_kl"]))
-    for row in chunk_obs:
-        kl_values.append(float(row["kl"]))
-    tau_kl = max(kl_values)
+CHUNK_CONTROL_CASES = 8
+HEAD_NOISE_COLUMNS = ["case_id", "source", "layer", "head", "num", "den", "rel"]
 
-    head_obs: Dict[Tuple[int, int], List[Dict[str, Any]]] = {
-        (int(layer), head): [] for layer in rec_layers for head in range(n_heads)
-    }
-    for row in chunk_obs:
-        for state in row["state_rows"]:
-            if state["channel"] != "gdn":
-                continue
-            key = (int(state["layer"]), int(state["head"]))
-            head_obs.setdefault(key, []).append(
-                {
-                    "source": f"same_text_chunking:{row['case_id']}",
-                    "num": float(state["num"]),
-                    "den": float(state["den"]),
-                    "rel": float(state["rel"]),
-                }
+
+def _finite(*values: Any) -> bool:
+    return all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+        for v in values
+    )
+
+
+def recompute_tau_head(
+    head_rows: Sequence[Dict[str, Any]], rec_layers: Sequence[int], n_heads: int
+) -> Tuple[Dict[str, Any], List[str]]:
+    """从逐头原始观测复算 τH（含不可判定标记）；返回 (tau_head, errors)。"""
+    errors: List[str] = []
+    expected = {(int(layer), head) for layer in rec_layers for head in range(n_heads)}
+    grouped: Dict[Tuple[str, str], Dict[Tuple[int, int], Dict[str, Any]]] = {}
+    rels: Dict[Tuple[int, int], List[float]] = {k: [] for k in expected}
+    dens: Dict[Tuple[int, int], List[float]] = {k: [] for k in expected}
+    for row in head_rows:
+        source = str(row.get("source", ""))
+        case_id = str(row.get("case_id", ""))
+        try:
+            layer, head = int(row.get("layer", -1)), int(row.get("head", -1))
+            num, den, rel = float(row.get("num")), float(row.get("den")), float(row.get("rel"))
+        except (TypeError, ValueError):
+            errors.append(f"逐头观测无法解析：{source}/{case_id} {row}")
+            continue
+        if not _finite(num, den, rel) or num < 0 or den < 0 or rel < 0:
+            errors.append(
+                f"逐头观测含非有限或异常值：{source}/{case_id} layer={layer} head={head} num={num} den={den} rel={rel}"
             )
-    # 无编辑重放的 GDN 头状态差（快照逐位一致 → 0）
-    for key, entries in head_obs.items():
-        den = max((e["den"] for e in entries), default=0.0)
-        entries.append({"source": "no_edit_restore", "num": 0.0, "den": den, "rel": 0.0})
-
+            continue
+        key = (layer, head)
+        if key not in expected:
+            errors.append(f"逐头观测出现未预期层/头：{source}/{case_id} layer={layer} head={head}")
+            continue
+        bucket = grouped.setdefault((source, case_id), {})
+        if key in bucket:
+            errors.append(f"逐头观测重复：{source}/{case_id} layer={layer} head={head}")
+            continue
+        bucket[key] = row
+        rels[key].append(rel)
+        dens[key].append(den)
+    for (source, case_id), bucket in grouped.items():
+        missing = expected - set(bucket)
+        if missing:
+            errors.append(
+                f"逐头观测缺头：{source}/{case_id} 缺失 {len(missing)} 个（如 {sorted(missing)[:5]}）"
+            )
     tau_head: Dict[str, Any] = {}
     undetermined: List[str] = []
-    for key in sorted(head_obs):
-        layer, head = key
-        entries = head_obs[key]
-        max_den = max((e["den"] for e in entries), default=0.0)
-        max_rel = max((e["rel"] for e in entries), default=0.0)
+    for layer, head in sorted(expected):
         label = f"{layer}:{head}"
-        if max_den < DEN_FLOOR:
-            undetermined.append(label)
-            tau_head[label] = {"layer": layer, "head": head, "tau": None, "undetermined": True, "max_den": max_den}
-        else:
+        values = rels[(layer, head)]
+        dmax = max(dens[(layer, head)], default=0.0)
+        if not values:
+            errors.append(f"层 {layer} 头 {head} 缺少任何逐头观测")
             tau_head[label] = {
                 "layer": layer,
                 "head": head,
-                "tau": max(max_rel, TAU_H_FLOOR),
-                "undetermined": False,
-                "max_den": max_den,
+                "tau": None,
+                "undetermined": True,
+                "max_den": dmax,
+                "observations": 0,
             }
-    return {
+            undetermined.append(label)
+            continue
+        entry: Dict[str, Any] = {
+            "layer": layer,
+            "head": head,
+            "undetermined": bool(dmax < DEN_FLOOR),
+            "max_den": dmax,
+            "observations": len(values),
+        }
+        if entry["undetermined"]:
+            entry["tau"] = None
+            undetermined.append(label)
+        else:
+            entry["tau"] = max(max(values), TAU_H_FLOOR)
+        tau_head[label] = entry
+    return tau_head, errors
+
+
+def _validate_conv_rows(
+    conv_rows: Sequence[Dict[str, Any]], rec_layers: Sequence[int], chunk_cases: Optional[Sequence[str]] = None
+) -> List[str]:
+    errors: List[str] = []
+    expected_layers = {int(layer) for layer in rec_layers}
+    seen: Dict[str, set] = {}
+    for row in conv_rows:
+        case_id = str(row.get("case_id", ""))
+        layer = int(row.get("layer", -1))
+        try:
+            num, den, rel = float(row.get("num")), float(row.get("den")), float(row.get("rel"))
+        except (TypeError, ValueError):
+            errors.append(f"Conv 观测无法解析：{case_id} layer={layer}")
+            continue
+        if not _finite(num, den, rel) or num < 0 or den < 0 or rel < 0:
+            errors.append(f"Conv 观测非有限或异常：{case_id} layer={layer}")
+            continue
+        if layer not in expected_layers:
+            errors.append(f"Conv 观测出现未预期层：{case_id} layer={layer}")
+            continue
+        bucket = seen.setdefault(case_id, set())
+        if layer in bucket:
+            errors.append(f"Conv 观测重复：{case_id} layer={layer}")
+            continue
+        bucket.add(layer)
+    for case_id, layers in seen.items():
+        if layers != expected_layers:
+            errors.append(f"Conv 观测缺层：{case_id} 缺失 {sorted(expected_layers - layers)}")
+    if chunk_cases is not None:
+        if set(seen) != set(chunk_cases):
+            errors.append(f"Conv 观测案例集合不符：{sorted(seen)} != {sorted(chunk_cases)}")
+    return errors
+
+
+def validate_noise_artifact(
+    noise: Dict[str, Any],
+    head_rows: Sequence[Dict[str, Any]],
+    rec_layers: Sequence[int],
+    n_heads: int,
+    *,
+    expected_chunk_cases: Optional[int] = CHUNK_CONTROL_CASES,
+    expected_no_edit_cases: Optional[int] = None,
+    conv_rows: Optional[Sequence[Dict[str, Any]]] = None,
+) -> List[str]:
+    """校验冻结 noise 的结构、有限性与原始观测复算一致性（可离线执行）。"""
+    errors: List[str] = []
+    tau_kl = noise.get("tau_kl")
+    if not _finite(tau_kl) or float(tau_kl) < TAU_KL_FLOOR:
+        errors.append(f"tau_kl 非有限或低于下限：{tau_kl}")
+    recomputed, head_errors = recompute_tau_head(head_rows, rec_layers, n_heads)
+    errors.extend(head_errors)
+    saved = noise.get("tau_head", {})
+    if set(saved) != set(recomputed):
+        errors.append(f"tau_head 头集合不完整：saved={len(saved)} recomputed={len(recomputed)}")
+    else:
+        for label, rec in recomputed.items():
+            got = saved[label]
+            if bool(got.get("undetermined")) != bool(rec["undetermined"]):
+                errors.append(f"{label} 不可判定标记与原始观测复算不一致")
+            if rec["tau"] is None:
+                if got.get("tau") is not None:
+                    errors.append(f"{label} 应为不可判定，但保存了 tau={got.get('tau')}")
+            elif not _finite(got.get("tau")) or abs(float(got["tau"]) - float(rec["tau"])) > 1e-12:
+                errors.append(f"{label} tau={got.get('tau')} 与原始观测复算 {rec['tau']} 不一致")
+    saved_undetermined = sorted(k for k, v in saved.items() if v.get("undetermined"))
+    if sorted(noise.get("undetermined_heads", [])) != saved_undetermined:
+        errors.append("undetermined_heads 与 tau_head 标记不一致")
+    chunk_rows = [r for r in head_rows if r.get("source") == "same_text_chunking"]
+    chunk_cases = {str(r.get("case_id")) for r in chunk_rows}
+    if expected_chunk_cases is not None:
+        if len(chunk_cases) != expected_chunk_cases:
+            errors.append(f"同文本分块对照案例数 {len(chunk_cases)} != {expected_chunk_cases}")
+        expected_rows = expected_chunk_cases * len(rec_layers) * n_heads
+        if len(chunk_rows) != expected_rows:
+            errors.append(f"同文本分块逐头观测行数 {len(chunk_rows)} != {expected_rows}")
+    no_edit_rows = [r for r in head_rows if r.get("source") == "no_edit_restore"]
+    if expected_no_edit_cases is not None:
+        no_edit_cases = {str(r.get("case_id")) for r in no_edit_rows}
+        if len(no_edit_cases) != expected_no_edit_cases:
+            errors.append(f"无编辑恢复观测案例数 {len(no_edit_cases)} != {expected_no_edit_cases}")
+        expected_rows = expected_no_edit_cases * len(rec_layers) * n_heads
+        if len(no_edit_rows) != expected_rows:
+            errors.append(f"无编辑恢复观测行数 {len(no_edit_rows)} != {expected_rows}")
+    if conv_rows is not None:
+        errors.extend(_validate_conv_rows(conv_rows, rec_layers, chunk_cases or None))
+    return errors
+
+
+def build_noise(
+    no_edit_observations: Sequence[Dict[str, Any]],
+    cross_checks: Dict[str, Any],
+    chunking_observations: Sequence[Dict[str, Any]],
+    head_rows: Sequence[Dict[str, Any]],
+    conv_rows: Sequence[Dict[str, Any]],
+    rec_layers: Sequence[int],
+    n_heads: int = 32,
+    *,
+    expected_chunk_cases: int = CHUNK_CONTROL_CASES,
+    expected_no_edit_cases: Optional[int] = None,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """冻结 τKL 与逐头 τH；保留逐头原始观测并校验有限值/结构。返回 (noise, errors)。"""
+    errors: List[str] = []
+    kl_values: List[float] = [TAU_KL_FLOOR]
+
+    def add_kl(value: Any, label: str) -> None:
+        if not _finite(value):
+            errors.append(f"{label} KL 非有限：{value}")
+            return
+        value = float(value)
+        if value < 0:
+            errors.append(f"{label} KL 为负：{value}")
+            return
+        kl_values.append(value)
+
+    for row in no_edit_observations:
+        add_kl(row["kl"] if "kl" in row else row["kl_vs_A"], f"no_edit:{row.get('case_id')}")
+    for row in cross_checks.get("cases", []):
+        add_kl(row.get("ab_kl"), f"cross_ab:{row.get('case_id')}")
+        add_kl(row.get("cd_kl"), f"cross_cd:{row.get('case_id')}")
+    for row in chunking_observations:
+        add_kl(row.get("kl"), f"same_text_chunking:{row.get('case_id')}")
+    tau_kl = max(kl_values)
+
+    tau_head, head_errors = recompute_tau_head(head_rows, rec_layers, n_heads)
+    errors.extend(head_errors)
+    errors.extend(_validate_conv_rows(conv_rows, rec_layers))
+    undetermined = sorted(k for k, v in tau_head.items() if v["undetermined"])
+
+    noise: Dict[str, Any] = {
         "tau_kl": tau_kl,
         "tau_head": tau_head,
         "undetermined_heads": undetermined,
         "floor": {"tau_kl": TAU_KL_FLOOR, "tau_h": TAU_H_FLOOR, "den_floor": DEN_FLOOR},
         "sources": {
-            "tau_kl": [
-                "no_edit_replay",
-                "cross_length",
-                "same_text_chunking",
-            ],
+            "tau_kl": ["no_edit_replay", "cross_length", "same_text_chunking"],
             "tau_head": ["no_edit_restore", "same_text_chunking"],
         },
-        "no_edit_observations": list(no_edit_obs),
+        "no_edit_observations": list(no_edit_observations),
         "cross_length_observations": cross_checks,
-        "same_text_chunking_observations": [
-            {k: v for k, v in row.items() if k != "state_rows"} for row in chunk_obs
-        ],
-        "same_text_chunking_conv": [
-            {
-                "case_id": row["case_id"],
-                "rows": [s for s in row["state_rows"] if s["channel"] == "conv"],
-            }
-            for row in chunk_obs
-        ],
+        "same_text_chunking_observations": list(chunking_observations),
+        "same_text_chunking_conv": list(conv_rows),
+        "raw_head_observations": [],
+        "errors": [],
     }
+    errors.extend(
+        validate_noise_artifact(
+            noise,
+            head_rows,
+            rec_layers,
+            n_heads,
+            expected_chunk_cases=expected_chunk_cases,
+            expected_no_edit_cases=expected_no_edit_cases,
+            conv_rows=conv_rows,
+        )
+    )
+    # 去重保持顺序
+    noise["errors"] = list(dict.fromkeys(errors))
+    return noise, noise["errors"]
 
 
 # --------------------------------------------------------------------------- 预算（B 侧）
@@ -1445,13 +1633,23 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
     paired_rows: List[Dict[str, Any]] = []
     smoke_times: List[Dict[str, Any]] = []
     no_edit_obs: List[Dict[str, Any]] = []
+    no_edit_head_rows: List[Dict[str, Any]] = []
     t_batch = time.perf_counter()
     for json_case in smoke:
         case = Bcases.from_json_row(json_case)
         outcome = execute_case(
-            model, case, rope, info, no_edit_live=True, check_snapshot_immutability=True
+            model,
+            case,
+            rope,
+            info,
+            no_edit_live=True,
+            want_no_edit_heads=True,
+            check_snapshot_immutability=True,
         )
         outcomes[case["case_id"]] = outcome
+        if not outcome["no_edit_head_stats"]:
+            raise RuntimeError(f"{case['case_id']}: 缺少无编辑恢复逐头观测")
+        no_edit_head_rows.extend(outcome["no_edit_head_stats"])
         group_rows.extend(make_group_rows(json_case, outcome))
         paired_rows.append(make_paired_row(json_case, outcome))
         smoke_times.append(
@@ -1489,13 +1687,79 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
     order_swap = check_order_swap(model, smoke, outcomes, rope, info)
     state_stats_s = measure_state_stats_seconds(model, smoke, rope, info)
 
-    noise = build_noise(
+    chunk_summary = [{k: v for k, v in row.items() if k != "state_rows"} for row in chunk_obs]
+    chunk_head_rows = [
+        {
+            "case_id": row["case_id"],
+            "source": "same_text_chunking",
+            "layer": state["layer"],
+            "head": state["head"],
+            "num": state["num"],
+            "den": state["den"],
+            "rel": state["rel"],
+        }
+        for row in chunk_obs
+        for state in row["state_rows"]
+        if state["channel"] == "gdn"
+    ]
+    chunk_conv_rows = [
+        {
+            "case_id": row["case_id"],
+            "source": "same_text_chunking",
+            "layer": state["layer"],
+            "head": -1,
+            "num": state["num"],
+            "den": state["den"],
+            "rel": state["rel"],
+        }
+        for row in chunk_obs
+        for state in row["state_rows"]
+        if state["channel"] == "conv"
+    ]
+    all_head_rows = chunk_head_rows + no_edit_head_rows
+    noise, noise_errors = build_noise(
         no_edit_obs,
         cross_checks,
-        chunk_obs,
+        chunk_summary,
+        all_head_rows,
+        chunk_conv_rows,
         rec_layers=info["recurrent_layers"],
         n_heads=int(info["linear_num_value_heads"]),
+        expected_chunk_cases=CHUNK_CONTROL_CASES,
+        expected_no_edit_cases=len(smoke),
     )
+    # 逐头原始观测单独落盘，noise.json 记录相对路径与 SHA-256
+    U.write_csv(smoke_dir / "noise-heads.csv", chunk_head_rows, HEAD_NOISE_COLUMNS)
+    U.write_csv(smoke_dir / "noise-heads-no-edit.csv", no_edit_head_rows, HEAD_NOISE_COLUMNS)
+    noise["raw_head_observations"] = [
+        {
+            "path": "b/smoke/noise-heads.csv",
+            "source": "same_text_chunking",
+            "rows": len(chunk_head_rows),
+            "sha256": U.sha256_file(smoke_dir / "noise-heads.csv"),
+        },
+        {
+            "path": "b/smoke/noise-heads-no-edit.csv",
+            "source": "no_edit_restore",
+            "rows": len(no_edit_head_rows),
+            "sha256": U.sha256_file(smoke_dir / "noise-heads-no-edit.csv"),
+        },
+    ]
+    noise_errors = list(
+        dict.fromkeys(
+            noise_errors
+            + validate_noise_artifact(
+                noise,
+                all_head_rows,
+                info["recurrent_layers"],
+                int(info["linear_num_value_heads"]),
+                expected_chunk_cases=CHUNK_CONTROL_CASES,
+                expected_no_edit_cases=len(smoke),
+                conv_rows=chunk_conv_rows,
+            )
+        )
+    )
+    noise["errors"] = noise_errors
     U.write_json(smoke_dir / "noise.json", noise)
 
     hashes = _write_batch_tables(smoke_dir, smoke, group_rows, paired_rows)
@@ -1518,9 +1782,7 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
         "empty_deletion": empty_checks,
         "zero_distance_fork": fork_checks,
         "cross_length": cross_checks,
-        "same_text_chunking": [
-            {k: v for k, v in row.items() if k != "state_rows"} for row in chunk_obs
-        ],
+        "same_text_chunking": chunk_summary,
         "order_swap": order_swap,
     }
     selfcheck_pass = bool(
@@ -1530,7 +1792,15 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
         and cross_checks["structural_pass"]
         and order_swap["pass"]
     )
-    noise_pass = bool(math.isfinite(noise["tau_kl"]) and noise["tau_kl"] >= TAU_KL_FLOOR)
+    expected_heads = len(info["recurrent_layers"]) * int(info["linear_num_value_heads"])
+    noise_pass = bool(
+        not noise_errors
+        and _finite(noise["tau_kl"])
+        and float(noise["tau_kl"]) >= TAU_KL_FLOOR
+        and len(noise["tau_head"]) == expected_heads
+        and len(chunk_head_rows) == CHUNK_CONTROL_CASES * expected_heads
+        and len(no_edit_head_rows) == len(smoke) * expected_heads
+    )
     status_value = "pass" if (selfcheck_pass and noise_pass and budget["fits_budget"]) else "invalid"
 
     status = {
@@ -1563,6 +1833,11 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
             "undetermined_heads": len(noise["undetermined_heads"]),
             "path": "b/smoke/noise.json",
             "sha256": U.sha256_file(smoke_dir / "noise.json"),
+            "raw_head_observations": noise["raw_head_observations"],
+            "chunking_head_rows": len(chunk_head_rows),
+            "no_edit_head_rows": len(no_edit_head_rows),
+            "chunking_conv_rows": len(chunk_conv_rows),
+            "errors": noise_errors,
         },
         "noise_pass": noise_pass,
         "budget": budget,
@@ -1573,7 +1848,7 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
             "state_stats_seconds_per_case": state_stats_s,
             "smoke_case_times": smoke_times,
         },
-        "failures": [],
+        "failures": list(noise_errors),
         "written_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     U.write_json(smoke_dir / "status.json", status)
@@ -1847,6 +2122,9 @@ def _write_b_report_smoke(
         f"{_fmt(max(r['max_abs_diff'] for r in check['order_swap']['cases']))}）",
         f"- 噪声标定: τKL={_fmt(noise['tau_kl'])}；τH 头数={len(noise['tau_head'])}；"
         f"不可判定头={len(noise['undetermined_heads'])}",
+        f"- 逐头原始观测: 同文本分块 {status['noise']['chunking_head_rows']} 行（8 例×24×32）；"
+        f"无编辑恢复 {status['noise']['no_edit_head_rows']} 行；Conv {status['noise']['chunking_conv_rows']} 行；"
+        f"校验错误 {len(status['noise']['errors'])} 条，可离线复算全部 τH",
         "",
         "| 语义 | Δ | 位置 | d | B KL 中位 | C KL 中位 | D KL 中位 |",
         "| --- | --- | --- | --- | --- | --- | --- |",

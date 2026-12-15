@@ -415,12 +415,13 @@ class TestMeasureLogic(unittest.TestCase):
             ],
             "structural_pass": True,
         }
-        state_rows = []
+        head_rows = []
         for layer in rec_layers:
             for head in range(32):
-                state_rows.append(
+                head_rows.append(
                     {
-                        "channel": "gdn",
+                        "case_id": "c1",
+                        "source": "same_text_chunking",
                         "layer": layer,
                         "head": head,
                         "num": 0.0 if not (layer == rec_layers[0] and head == 0) else 1.0,
@@ -428,9 +429,21 @@ class TestMeasureLogic(unittest.TestCase):
                         "rel": 0.0 if not (layer == rec_layers[0] and head == 0) else 0.5,
                     }
                 )
-            state_rows.append(
-                {"channel": "conv", "layer": layer, "head": -1, "num": 0.0, "den": 1.0, "rel": 0.0}
-            )
+                head_rows.append(
+                    {
+                        "case_id": "c1",
+                        "source": "no_edit_restore",
+                        "layer": layer,
+                        "head": head,
+                        "num": 0.0,
+                        "den": 0.0 if (layer == rec_layers[0] and head == 1) else 2.0,
+                        "rel": 0.0,
+                    }
+                )
+        conv_rows = [
+            {"case_id": "c1", "source": "same_text_chunking", "layer": layer, "head": -1, "num": 0.0, "den": 1.0, "rel": 0.0}
+            for layer in rec_layers
+        ]
         chunk_obs = [
             {
                 "design": "matrix",
@@ -440,10 +453,20 @@ class TestMeasureLogic(unittest.TestCase):
                 "kl": 4e-6,
                 "max_abs_diff": 1e-3,
                 "top1_mismatch": 0,
-                "state_rows": state_rows,
             }
         ]
-        noise = Bm.build_noise(no_edit, cross, chunk_obs, rec_layers, n_heads=32)
+        noise, errors = Bm.build_noise(
+            no_edit,
+            cross,
+            chunk_obs,
+            head_rows,
+            conv_rows,
+            rec_layers,
+            n_heads=32,
+            expected_chunk_cases=1,
+            expected_no_edit_cases=1,
+        )
+        self.assertEqual(errors, [])
         self.assertAlmostEqual(noise["tau_kl"], 4e-6, places=12)
         hot = noise["tau_head"][f"{rec_layers[0]}:0"]
         self.assertAlmostEqual(hot["tau"], 0.5, places=6)
@@ -689,7 +712,38 @@ def build_fixture_run(run: Path, research_root: Path, with_b2: bool = True) -> N
         [{"case_id": f"smoke-{i:02d}", "group": g} for i in range(20) for g in ("A", "B", "C", "D")],
     )
     U.write_csv(smoke / "paired.csv", [{"case_id": f"smoke-{i:02d}"} for i in range(20)], ["case_id"])
-    U.write_json(smoke / "noise.json", {"tau_kl": 0.01, "tau_head": {}, "undetermined_heads": []})
+    U.write_csv(
+        smoke / "noise-heads.csv",
+        [{"case_id": "smoke-00", "source": "same_text_chunking", "layer": 0, "head": 0, "num": 1.0, "den": 2.0, "rel": 0.5}],
+        Bm.HEAD_NOISE_COLUMNS,
+    )
+    U.write_csv(
+        smoke / "noise-heads-no-edit.csv",
+        [{"case_id": "smoke-00", "source": "no_edit_restore", "layer": 0, "head": 0, "num": 0.0, "den": 2.0, "rel": 0.0}],
+        Bm.HEAD_NOISE_COLUMNS,
+    )
+    U.write_json(
+        smoke / "noise.json",
+        {
+            "tau_kl": 0.01,
+            "tau_head": {},
+            "undetermined_heads": [],
+            "raw_head_observations": [
+                {
+                    "path": "b/smoke/noise-heads.csv",
+                    "source": "same_text_chunking",
+                    "rows": 1,
+                    "sha256": U.sha256_file(smoke / "noise-heads.csv"),
+                },
+                {
+                    "path": "b/smoke/noise-heads-no-edit.csv",
+                    "source": "no_edit_restore",
+                    "rows": 1,
+                    "sha256": U.sha256_file(smoke / "noise-heads-no-edit.csv"),
+                },
+            ],
+        },
+    )
     b1_status = {
         "status": "pass",
         "run_id": run.name,
@@ -930,6 +984,41 @@ class TestStageHandoffIntegrity(unittest.TestCase):
 
             # 合法夹具仍通过
             self.assertEqual(Bm.validate_b1(run, self.root, pre)["tau_kl"], noise["tau_kl"])
+
+    def test_validate_b1_raw_head_observation_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 篡改逐头原始观测文件（保留旧 SHA）
+            run = self._fixture(tmp, "run-b1-raw-tamper")
+            p = run / "b" / "smoke" / "noise-heads.csv"
+            p.write_text(p.read_text().replace("0.5", "9.9"))
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(run, self.root, Bm.preflight_a(run, self.root))
+
+            # 缺少逐头原始观测记录
+            run2 = self._fixture(tmp, "run-b1-raw-missing")
+            np_ = run2 / "b" / "smoke" / "noise.json"
+            n = U.read_json(np_)
+            n["raw_head_observations"] = []
+            U.write_json(np_, n)
+            st = U.read_json(run2 / "b" / "smoke" / "status.json")
+            st["noise"]["sha256"] = U.sha256_file(np_)
+            U.write_json(run2 / "b" / "smoke" / "status.json", st)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(run2, self.root, Bm.preflight_a(run2, self.root))
+
+            # 缺少某个来源（如 no_edit_restore）
+            run3 = self._fixture(tmp, "run-b1-raw-source")
+            np_ = run3 / "b" / "smoke" / "noise.json"
+            n = U.read_json(np_)
+            n["raw_head_observations"] = [
+                r for r in n["raw_head_observations"] if r["source"] != "no_edit_restore"
+            ]
+            U.write_json(np_, n)
+            st = U.read_json(run3 / "b" / "smoke" / "status.json")
+            st["noise"]["sha256"] = U.sha256_file(np_)
+            U.write_json(run3 / "b" / "smoke" / "status.json", st)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(run3, self.root, Bm.preflight_a(run3, self.root))
 
     def test_validate_b2_negative_cases(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1253,6 +1342,240 @@ class TestBatchLogic(unittest.TestCase):
             Bm._write_b_report_distance(run, status, rows, state_rows, noise)
             text = (run / "report.md").read_text()
             self.assertIn("B3", text)
+
+
+class TestHeadNoiseObservations(unittest.TestCase):
+    """P1-3 逐头噪声原始观测、有限值与结构完整性。"""
+
+    HEADS = 32
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tiny = fixtures.tiny_model()
+        cls.info = R.describe(cls.tiny, None, None)
+        cls.rope = R.rope_spec(cls.tiny)
+        cls.rec_layers = list(cls.info["recurrent_layers"])
+
+    def _rows(self, cases, source, rel_fn=None, den_fn=None, num_fn=None):
+        rows = []
+        for case_id in cases:
+            for layer in self.rec_layers:
+                for head in range(self.HEADS):
+                    rel = rel_fn(case_id, layer, head) if rel_fn else 0.0
+                    den = den_fn(case_id, layer, head) if den_fn else 2.0
+                    num = num_fn(case_id, layer, head) if num_fn else rel * den
+                    rows.append(
+                        {
+                            "case_id": case_id,
+                            "source": source,
+                            "layer": layer,
+                            "head": head,
+                            "num": num,
+                            "den": den,
+                            "rel": rel,
+                        }
+                    )
+        return rows
+
+    def _conv_rows(self, cases):
+        return [
+            {"case_id": cid, "source": "same_text_chunking", "layer": layer, "head": -1, "num": 0.0, "den": 1.0, "rel": 0.0}
+            for cid in cases
+            for layer in self.rec_layers
+        ]
+
+    def test_recompute_tau_head_rejects_bad_observations(self):
+        cases = [f"c{i}" for i in range(2)]
+        rows = self._rows(cases, "same_text_chunking")
+        tau, errors = Bm.recompute_tau_head(rows, self.rec_layers, self.HEADS)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(tau), 24 * 32)
+        self.assertAlmostEqual(tau["0:0"]["tau"], 1e-7, places=12)
+
+        # NaN 相对差
+        bad = [dict(r) for r in rows]
+        bad[0]["rel"] = float("nan")
+        _, errors = Bm.recompute_tau_head(bad, self.rec_layers, self.HEADS)
+        self.assertTrue(any("非有限" in e for e in errors), errors)
+
+        # Inf 分母
+        bad = [dict(r) for r in rows]
+        bad[1]["den"] = float("inf")
+        _, errors = Bm.recompute_tau_head(bad, self.rec_layers, self.HEADS)
+        self.assertTrue(any("非有限" in e for e in errors), errors)
+
+        # 缺失头
+        _, errors = Bm.recompute_tau_head(rows[1:], self.rec_layers, self.HEADS)
+        self.assertTrue(any("缺头" in e for e in errors), errors)
+
+        # 重复头
+        _, errors = Bm.recompute_tau_head(rows + [rows[0]], self.rec_layers, self.HEADS)
+        self.assertTrue(any("重复" in e for e in errors), errors)
+
+        # 未预期层
+        extra = dict(rows[0])
+        extra["layer"] = 99
+        _, errors = Bm.recompute_tau_head(rows + [extra], self.rec_layers, self.HEADS)
+        self.assertTrue(any("未预期" in e for e in errors), errors)
+
+    def test_build_noise_and_artifact_validation(self):
+        chunk_cases = [f"chunk-{i}" for i in range(8)]
+        no_edit_cases = ["smoke-00", "smoke-01"]
+
+        def rel_fn(cid, layer, head):
+            if layer == self.rec_layers[0] and head == 0:
+                return 0.5 if cid == chunk_cases[0] else 0.1
+            if cid == chunk_cases[3] and head == 7:
+                return 0.25
+            return 0.0
+
+        def den_fn(cid, layer, head):
+            if head == 1:
+                return 0.0  # 分母过小 → 不可判定
+            return 2.0
+
+        chunk_rows = self._rows(chunk_cases, "same_text_chunking", rel_fn=rel_fn, den_fn=den_fn)
+        no_edit_rows = self._rows(
+            no_edit_cases,
+            "no_edit_restore",
+            rel_fn=lambda c, l, h: 0.0,
+            den_fn=den_fn,
+            num_fn=lambda c, l, h: 0.0,
+        )
+        head_rows = chunk_rows + no_edit_rows
+        conv_rows = self._conv_rows(chunk_cases)
+        no_edit_obs = [
+            {"case_id": "smoke-00", "kl": 0.0, "max_abs_diff": 0.0, "top1_mismatch": 0},
+            {"case_id": "smoke-01", "kl": 2e-6, "max_abs_diff": 1e-3, "top1_mismatch": 0},
+        ]
+        cross = {
+            "cases": [
+                {"case_id": "x", "ab_kl": 5e-7, "cd_kl": 3e-6, "structural_pass": True}
+            ],
+            "structural_pass": True,
+        }
+        chunk_obs = [
+            {"design": "matrix", "case_id": chunk_cases[0], "kind": "EVICT", "kl": 4e-6, "max_abs_diff": 1e-3, "top1_mismatch": 0}
+        ]
+        noise, errors = Bm.build_noise(
+            no_edit_obs,
+            cross,
+            chunk_obs,
+            head_rows,
+            conv_rows,
+            self.rec_layers,
+            n_heads=self.HEADS,
+            expected_chunk_cases=8,
+            expected_no_edit_cases=2,
+        )
+        self.assertEqual(errors, [])
+        self.assertAlmostEqual(noise["tau_kl"], 4e-6, places=12)
+        self.assertEqual(len(noise["tau_head"]), 24 * 32)
+        self.assertAlmostEqual(noise["tau_head"][f"{self.rec_layers[0]}:0"]["tau"], 0.5, places=9)
+        self.assertAlmostEqual(noise["tau_head"][f"{self.rec_layers[0]}:7"]["tau"], 0.25, places=9)
+        undet_label = f"{self.rec_layers[0]}:1"
+        self.assertTrue(noise["tau_head"][undet_label]["undetermined"])
+        self.assertIsNone(noise["tau_head"][undet_label]["tau"])
+        self.assertIn(undet_label, noise["undetermined_heads"])
+        self.assertEqual(
+            Bm.validate_noise_artifact(
+                noise,
+                head_rows,
+                self.rec_layers,
+                self.HEADS,
+                expected_chunk_cases=8,
+                expected_no_edit_cases=2,
+                conv_rows=conv_rows,
+            ),
+            [],
+        )
+
+        # 角色：保存的 τH 与原始观测复算不一致
+        tampered = dict(noise)
+        tampered["tau_head"] = {k: dict(v) for k, v in noise["tau_head"].items()}
+        tampered["tau_head"][f"{self.rec_layers[0]}:0"]["tau"] = 0.9
+        errs = Bm.validate_noise_artifact(
+            tampered, head_rows, self.rec_layers, self.HEADS,
+            expected_chunk_cases=8, expected_no_edit_cases=2, conv_rows=conv_rows,
+        )
+        self.assertTrue(any("不一致" in e for e in errs), errs)
+
+        # NaN 观测 → 显式失败
+        bad_rows = [dict(r) for r in head_rows]
+        bad_rows[5]["rel"] = float("nan")
+        errs = Bm.validate_noise_artifact(
+            noise, bad_rows, self.rec_layers, self.HEADS,
+            expected_chunk_cases=8, expected_no_edit_cases=2, conv_rows=conv_rows,
+        )
+        self.assertTrue(errs)
+
+        # 缺头 → 显式失败
+        errs = Bm.validate_noise_artifact(
+            noise, head_rows[1:], self.rec_layers, self.HEADS,
+            expected_chunk_cases=8, expected_no_edit_cases=2, conv_rows=conv_rows,
+        )
+        self.assertTrue(errs)
+
+        # 案例数 / 行数不符 → 显式失败
+        errs = Bm.validate_noise_artifact(
+            noise, head_rows, self.rec_layers, self.HEADS,
+            expected_chunk_cases=9, expected_no_edit_cases=2, conv_rows=conv_rows,
+        )
+        self.assertTrue(any("案例数" in e or "行数" in e for e in errs), errs)
+
+        # Conv 缺失/NaN → 显式失败
+        errs = Bm.validate_noise_artifact(
+            noise, head_rows, self.rec_layers, self.HEADS,
+            expected_chunk_cases=8, expected_no_edit_cases=2, conv_rows=conv_rows[1:],
+        )
+        self.assertTrue(any("Conv" in e for e in errs), errs)
+
+        # KL 非有限 → build_noise 报告错误且 tau_kl 保持有限
+        bad_obs = [dict(o) for o in chunk_obs]
+        bad_obs[0]["kl"] = float("nan")
+        noise2, errors2 = Bm.build_noise(
+            no_edit_obs, cross, bad_obs, head_rows, conv_rows,
+            self.rec_layers, n_heads=self.HEADS,
+            expected_chunk_cases=8, expected_no_edit_cases=2,
+        )
+        self.assertTrue(errors2)
+        self.assertTrue(Bm._finite(noise2["tau_kl"]))
+
+    def test_execute_case_records_no_edit_head_observations(self):
+        P = fixtures.tiny_ids(8, 31)
+        X = fixtures.tiny_ids(4, 32)
+        S = fixtures.tiny_ids(6, 33)
+        Q = fixtures.tiny_ids(3, 34)
+        case = {
+            "task_id": "t00",
+            "case_id": "tiny-head-0",
+            "split": "explore",
+            "kind": "RETRACT",
+            "prefix_ids": P,
+            "removed_ids": X,
+            "suffix_ids": S,
+            "query_ids": Q,
+            "gold": "1",
+            "stale": "2",
+            "source": {"template": "test", "seed": 42, "evidence": "suffix", "design": "matrix"},
+            "delta": 4,
+            "d": 6,
+            "position": "front",
+        }
+        out = Bm.execute_case(
+            self.tiny, case, self.rope, self.info, want_no_edit_heads=True
+        )
+        rows = out["no_edit_head_stats"]
+        self.assertEqual(len(rows), 24 * 32)
+        self.assertEqual({r["source"] for r in rows}, {"no_edit_restore"})
+        self.assertEqual(len({(r["layer"], r["head"]) for r in rows}), 24 * 32)
+        for r in rows:
+            self.assertTrue(Bm._finite(r["num"], r["den"], r["rel"]))
+            self.assertEqual(r["num"], 0.0)
+            self.assertEqual(r["rel"], 0.0)
+            self.assertGreater(r["den"], 0.0)
+        out2 = Bm.execute_case(self.tiny, case, self.rope, self.info)
+        self.assertIsNone(out2["no_edit_head_stats"])
 
 
 if __name__ == "__main__":
