@@ -69,6 +69,8 @@ BASH
 
 **放量前复核**　A、B 可以一起实现。第一轮跑到 B1 即停，交付本地提交、远端 `$RUN`、A 的自检记录、B1 原始结果、噪声标定与更新后的机时估算。由独立复核者核对源码哈希、快照隔离、Δ-RoPE 原生对照、分组和位置，再从原始记录复算指标。复跑使用独立输出目录。复核通过后按顺序运行 B2、B3。
 
+正式实验前先确认当前源码与同轮 B1 的记录一致。B2 平局和 B3 批次规模的回归用例见[修复与验收记录](phase-b-known-issues.md)。
+
 ```bash
 bash research/scripts/run.sh "${RUN_ID:?请设置 A1 的运行 ID}" <<'BASH'
 python -m noa_r0 matrix --run "$RUN" --mode full --seed 42
