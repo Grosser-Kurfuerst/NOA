@@ -313,6 +313,7 @@ METRIC_COLUMNS = [
     "kl_D_to_add_median",
     "kl_A_to_add_mean",
     "kl_A_to_add_median",
+    "kv_restore_delta_mean",
     "kv_restore_delta_median",
     "restore_improved",
     "restore_worsened",
@@ -474,6 +475,7 @@ def summarize_rows(
             worsened += 1
         else:
             not_exceeded += 1
+    out["kv_restore_delta_mean"] = _mean(restore_vals)
     out["kv_restore_delta_median"] = _median(restore_vals)
     out["restore_improved"] = int(improved)
     out["restore_worsened"] = int(worsened)

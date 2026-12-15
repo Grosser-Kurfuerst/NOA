@@ -1566,6 +1566,7 @@ class TestTracePipeline(unittest.TestCase):
                     "stale_n", "single_channel_over_tau_n",
                     "b_minus_c_gt_tau", "b_minus_c_lt_neg_tau", "b_minus_c_within_tau",
                     "interaction_neg_over_tau", "interaction_pos_over_tau", "common_coverage",
+                    "kv_restore_delta_mean", "kv_restore_delta_median",
                 ):
                     self.assertIn(col, metrics_csv[0])
                 all_row = metrics[("all", "all")]
@@ -1593,6 +1594,9 @@ class TestTracePipeline(unittest.TestCase):
                 self.assertIn("### H2 · RETRACT 负交互、D→C 变化与旧值残留", report)
                 self.assertIn("### H3 · 答案/证据分层（探索性）", report)
                 self.assertIn("### 共同分层覆盖", report)
+                self.assertIn("E_D−E_C 中位/均值", report)
+                self.assertIn("可做分层描述性对照", report)
+                self.assertNotIn("可做语义归因", report)
                 # 重复 evaluate 拒绝覆盖
                 with self.assertRaises(T.TracesError):
                     T.run_evaluate(
@@ -1889,10 +1893,12 @@ class TestHypothesisStatistics(unittest.TestCase):
         single = [c for c in common if not c["has_both_semantics"]]
         self.assertEqual(len(both), 1)
         self.assertEqual(both[0]["kinds_present"], ["EVICT", "RETRACT"])
-        self.assertTrue(both[0]["allow_semantic_attribution"])
+        self.assertFalse(both[0]["allow_semantic_attribution"])
+        self.assertTrue(both[0]["allow_descriptive_comparison"])
         self.assertEqual(len(single), 1)
         self.assertEqual(single[0]["kinds_present"], ["RETRACT"])
         self.assertFalse(single[0]["allow_semantic_attribution"])
+        self.assertFalse(single[0]["allow_descriptive_comparison"])
         # 落盘 CSV 读回并独立复算全部指标
         metrics_rows = S.build_metrics_rows(rows, tau)
         with tempfile.TemporaryDirectory() as tmp:
@@ -1918,9 +1924,60 @@ class TestHypothesisStatistics(unittest.TestCase):
             self.assertEqual(common_row["common_coverage"], "both_kinds")
             single_row = by_sub[("common_stratum", "kind=RETRACT|delta_bucket=[0,256)|d_bucket=[1024,+inf)|position_bucket=mid")]
             self.assertEqual(single_row["common_coverage"], "RETRACT_only")
-
-
-
+    def test_restore_delta_mean_median_csv_summary_and_report(self):
+        tau = 0.01
+        rows = [
+            self._row("m1", kind="RETRACT", subtype="clean", kv_restore_delta=-0.01, kl_B=0.05, kl_C=0.10, kl_D=0.09, stale_hit_A=0, stale_hit_B=0, stale_hit_C=0, stale_hit_D=0),
+            self._row("m2", kind="RETRACT", subtype="clean", kv_restore_delta=0.00, kl_B=0.05, kl_C=0.10, kl_D=0.10, stale_hit_A=0, stale_hit_B=0, stale_hit_C=0, stale_hit_D=0),
+            self._row("m3", kind="RETRACT", subtype="clean", kv_restore_delta=0.04, kl_B=0.05, kl_C=0.10, kl_D=0.14, stale_hit_A=0, stale_hit_B=0, stale_hit_C=0, stale_hit_D=0),
+        ]
+        summary = S.summarize_rows(rows, tau, scope="all", subset="all")
+        self.assertAlmostEqual(float(summary["kv_restore_delta_mean"]), 0.01, places=12)
+        self.assertAlmostEqual(float(summary["kv_restore_delta_median"]), 0.0, places=12)
+        self.assertEqual(S.summarize_rows([], tau, scope="empty", subset="empty")["kv_restore_delta_mean"], S.NA)
+        hyp = T.hypothesis_summary(rows, tau)
+        for key in ("retract", "clean"):
+            block = hyp["h2_retract"][key]
+            self.assertAlmostEqual(float(block["d2c_kl"]["mean"]), 0.01, places=12)
+            self.assertAlmostEqual(float(block["d2c_kl"]["median"]), 0.0, places=12)
+            self.assertAlmostEqual(float(block["metrics"]["kv_restore_delta_mean"]), 0.01, places=12)
+            self.assertAlmostEqual(float(block["metrics"]["kv_restore_delta_median"]), 0.0, places=12)
+            self.assertIn("kv_restore_delta_mean", S.METRIC_COLUMNS)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            c_dir = run / "c"
+            c_dir.mkdir(parents=True)
+            paired_path = c_dir / "paired.csv"
+            U.write_csv(paired_path, rows, T.C_PAIRED_COLUMNS)
+            metrics_rows = S.build_metrics_rows(rows, tau)
+            metrics_path = c_dir / "metrics.csv"
+            S.write_metrics_csv(metrics_path, metrics_rows)
+            read_back = T.Bm._read_csv_dicts(metrics_path)
+            header = set(read_back[0].keys())
+            self.assertIn("kv_restore_delta_mean", header)
+            self.assertIn("kv_restore_delta_median", header)
+            row = next(r for r in read_back if r["scope"] == "all" and r["subset"] == "all")
+            self.assertAlmostEqual(float(row["kv_restore_delta_mean"]), 0.01, places=10)
+            self.assertAlmostEqual(float(row["kv_restore_delta_median"]), 0.0, places=10)
+            recomputed = T._recompute_metrics_from_csv(paired_path, tau)
+            self.assertEqual(T._metrics_match(metrics_rows, recomputed), [])
+            status = {
+                "run_id": run.name,
+                "split": "explore",
+                "status": "pass",
+                "counts": {"explore_cases": 3, "group_records": 12, "paired_rows": 3, "holdout_cases": 0, "holdout_predictions": 0},
+                "frozen_scale_validation": {"default": False},
+                "tau_kl_frozen": tau,
+                "max_new_tokens": 32,
+                "diagnostic_corrections": [],
+                "hypotheses_sha256": "0" * 64,
+            }
+            T._write_c_report(run, status=status, metric_rows=metrics_rows, paired_rows=rows, hyp=hyp)
+            report = (run / "report.md").read_text(encoding="utf-8")
+            self.assertIn("E_D−E_C 中位/均值", report)
+            self.assertIn("0 / 0.01", report)
+            self.assertIn("可做分层描述性对照", report)
+            self.assertNotIn("可做语义归因", report)
 
 
 if __name__ == "__main__":

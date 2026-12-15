@@ -2810,6 +2810,8 @@ def hypothesis_summary(paired_rows: Sequence[Mapping[str, Any]], tau_kl: float) 
         "restore_improved",
         "restore_worsened",
         "restore_not_exceeded",
+        "kv_restore_delta_mean",
+        "kv_restore_delta_median",
         "d2c_right_to_wrong",
         "d2c_wrong_to_right",
         "d2c_unchanged_correct",
@@ -3048,6 +3050,7 @@ def hypothesis_summary(paired_rows: Sequence[Mapping[str, Any]], tau_kl: float) 
                 "d2c_transitions_all": {"hit_to_miss": S.NA, "miss_to_hit": S.NA, "unchanged_hit": S.NA, "unchanged_miss": S.NA, "hit_to_miss_case_ids": [], "miss_to_hit_case_ids": [], "unchanged_hit_case_ids": [], "unchanged_miss_case_ids": []},
                 "d2c_transitions_aok": {"hit_to_miss": S.NA, "miss_to_hit": S.NA, "unchanged_hit": S.NA, "unchanged_miss": S.NA, "hit_to_miss_case_ids": [], "miss_to_hit_case_ids": [], "unchanged_hit_case_ids": [], "unchanged_miss_case_ids": []},
             }
+        metrics_brief = _brief(rows, f"h2_{label}", f"h2={label}")
         return {
             "label": label,
             "n_cases": len(rows),
@@ -3074,12 +3077,14 @@ def hypothesis_summary(paired_rows: Sequence[Mapping[str, Any]], tau_kl: float) 
                 "improved_case_ids": _ids(kl_improved),
                 "worsened_case_ids": _ids(kl_worsened),
                 "not_exceeded_case_ids": _ids(kl_flat),
+                "mean": metrics_brief["kv_restore_delta_mean"],
+                "median": metrics_brief["kv_restore_delta_median"],
                 "rule": "E_D−E_C > τKL 改善；< −τKL 恶化；其余未超参考",
             },
             "d2c_answer_flips_all": flips_all,
             "d2c_answer_flips_a_correct": flips_aok,
             "stale": stale_block,
-            "metrics": _brief(rows, f"h2_{label}", f"h2={label}"),
+            "metrics": metrics_brief,
         }
 
     h2_retract = _h2(retract, "RETRACT") if retract else {"label": "RETRACT", "n_cases": 0, "n_tasks": 0}
@@ -3194,8 +3199,9 @@ def hypothesis_summary(paired_rows: Sequence[Mapping[str, Any]], tau_kl: float) 
             "position_bucket": key[2],
             "kinds_present": kinds,
             "has_both_semantics": bool(has_both),
-            "allow_semantic_attribution": bool(has_both),
-            "note": "两语义共同覆盖，可做描述性语义对照" if has_both else "仅单一语义覆盖，只能描述，禁止语义效果归因",
+            "allow_semantic_attribution": False,
+            "allow_descriptive_comparison": bool(has_both),
+            "note": "两语义共同覆盖，可做分层描述性对照，不足以支持语义因果归因" if has_both else "仅单一语义覆盖，只能描述，禁止语义归因",
             "groups": {},
         }
         for kind in kinds:
@@ -3275,7 +3281,7 @@ def _write_c_report(
         "",
         "### 加性诊断与 D→C 配对变化",
         "",
-        "| 子集 | kl_D_to_add 中位/均值 | kl_A_to_add 中位/均值 | E_D−E_C 中位 | 改善/恶化/未超参考 | D→C 对转错/错转对/不变对/不变错 | D→C 旧值 hit→miss / miss→hit |",
+        "| 子集 | kl_D_to_add 中位/均值 | kl_A_to_add 中位/均值 | E_D−E_C 中位/均值 | 改善/恶化/未超参考 | D→C 对转错/错转对/不变对/不变错 | D→C 旧值 hit→miss / miss→hit |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for scope, subset in wanted[:5]:
@@ -3290,7 +3296,7 @@ def _write_c_report(
         lines.append(
             f"| {subset} | {fmt(row['kl_D_to_add_median'])} / {fmt(row['kl_D_to_add_mean'])} | "
             f"{fmt(row['kl_A_to_add_median'])} / {fmt(row['kl_A_to_add_mean'])} | "
-            f"{fmt(row['kv_restore_delta_median'])} | "
+            f"{fmt(row['kv_restore_delta_median'])} / {fmt(row['kv_restore_delta_mean'])} | "
             f"{row['restore_improved']}/{row['restore_worsened']}/{row['restore_not_exceeded']} | "
             f"{flips} | {stale_flips} |"
         )
@@ -3381,7 +3387,7 @@ def _write_c_report(
         "",
         "### 共同分层覆盖（(delta_bucket, d_bucket, position_bucket)）",
         "",
-        "| delta | d | position | 覆盖语义 | 共同覆盖 | 可做语义归因 | 明细 |",
+        "| delta | d | position | 覆盖语义 | 共同覆盖 | 可做分层描述性对照 | 明细 |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for entry in hyp.get("common_strata", []):
@@ -3396,13 +3402,13 @@ def _write_c_report(
         lines.append(
             f"| {entry['delta_bucket']} | {entry['d_bucket']} | {entry['position_bucket']} | "
             f"{'/'.join(entry['kinds_present'])} | {str(entry['has_both_semantics']).lower()} | "
-            f"{str(entry['allow_semantic_attribution']).lower()} | {'; '.join(detail)} |"
+            f"{str(entry.get('allow_descriptive_comparison', entry['has_both_semantics'])).lower()} | {'; '.join(detail)} |"
         )
     if not hyp.get("common_strata"):
         lines.append("| - | - | - | - | false | false | 无样本 |")
     lines += [
         "",
-        "- 说明: 本节目录由 evaluate 命令自动写出，计数与 c/metrics.csv 一致；缺少共同覆盖的组合只描述、禁止语义效果归因。"
+        "- 说明: 本节目录由 evaluate 命令自动写出，计数与 c/metrics.csv 一致；共同覆盖仅表示可做分层描述性对照，不足以支持语义因果归因；缺少共同覆盖的组合只描述。"
         "两项加性 KL 不参与 D0 门禁；C 阶段最终结论以独立复核为准，不将本准备批次视作正式实验通过。",
     ]
     U.update_report_section(run, "C", "\n".join(lines))
