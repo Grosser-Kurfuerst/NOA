@@ -111,6 +111,26 @@ class PreflightError(RuntimeError):
     pass
 
 
+CORE_SOURCE_FILES = (
+    "configs/4b.yaml",
+    "noa_r0/cases.py",
+    "noa_r0/edit.py",
+    "noa_r0/measure.py",
+    "noa_r0/runtime.py",
+    "noa_r0/util.py",
+    "pyproject.toml",
+)
+B1_EXPECTED_CASES = 20
+B1_EXPECTED_GROUP_RECORDS = 80
+B1_EXPECTED_PAIRED_ROWS = 20
+B2_EXPECTED_CASES = 360
+B2_EXPECTED_GROUP_RECORDS = 1440
+B2_EXPECTED_PAIRED_ROWS = 360
+B2_EXPECTED_WINDOW_ROWS = 40
+B2_STRATA = 18
+B2_CASES_PER_STRATUM = 20
+
+
 # --------------------------------------------------------------------------- A 阶段前置校验
 def _read_timing_rows(run: Path) -> List[Dict[str, Any]]:
     rows = []
@@ -146,7 +166,7 @@ def U_csv_reader(f):
 
 
 def preflight_a(run: Path, research_root: Path) -> Dict[str, Any]:
-    """核对 A 的配置、版本、feed、源码哈希与状态；不匹配立即中止。"""
+    """核对 A 的配置、版本、feed、模型/上游、源哈希与状态；不匹配立即中止。"""
     a_dir = run / "a"
     for name in ("status.json", "manifest.json", "checks.json", "timing.csv", "config.yaml"):
         if not (a_dir / name).exists():
@@ -158,6 +178,18 @@ def preflight_a(run: Path, research_root: Path) -> Dict[str, Any]:
     checks = U.read_json(a_dir / "checks.json")
     if not checks.get("pass"):
         raise PreflightError("A 阶段 checks.json 未通过")
+
+    # 同一轮实验 + manifest/checks 记录哈希
+    if a_status.get("run_id") != run.name:
+        raise PreflightError(
+            f"A status.json 属于其他运行目录：{a_status.get('run_id')} != {run.name}"
+        )
+    if manifest.get("run_id") != run.name or checks.get("run_id") != run.name:
+        raise PreflightError(
+            f"A manifest/checks 的 run_id 与当前目录不一致：{manifest.get('run_id')} / {checks.get('run_id')}"
+        )
+    _verify_recorded_sha(a_dir / "manifest.json", a_status.get("manifest_sha256"), "a/manifest.json")
+    _verify_recorded_sha(a_dir / "checks.json", a_status.get("checks_sha256"), "a/checks.json")
 
     cfg_path = a_dir / "config.yaml"
     cfg_sha = U.sha256_file(cfg_path)
@@ -171,6 +203,32 @@ def preflight_a(run: Path, research_root: Path) -> Dict[str, Any]:
         raise PreflightError(f"A 阶段 feed 不是 tokenwise：{cfg.query_feed}")
     if manifest["config"]["query_feed"] != cfg.query_feed:
         raise PreflightError("manifest 记录的 feed 与配置不一致")
+    if a_status.get("feed") != cfg.query_feed:
+        raise PreflightError(f"A status 的 feed 与配置不一致：{a_status.get('feed')}")
+
+    # 模型与上游版本
+    model_info = manifest.get("model", {})
+    if model_info.get("hf_id") != cfg.hf_id or model_info.get("name") != cfg.name:
+        raise PreflightError(f"A 记录的模型与配置不一致：{model_info.get('hf_id')} / {model_info.get('name')}")
+    if (
+        model_info.get("model_class") != R.REQUIRED_MODEL_CLASS
+        or model_info.get("text_model_class") != R.REQUIRED_TEXT_CLASS
+        or model_info.get("dtype") != "bfloat16"
+    ):
+        raise PreflightError("A 记录的模型类/dtype 与要求不一致")
+    if int(model_info.get("num_attention_layers", -1)) != 8 or int(model_info.get("num_recurrent_layers", -1)) != 24:
+        raise PreflightError("A 记录的层结构不是 8 注意力 / 24 GDN")
+    upstream_recorded = manifest.get("upstream", {}).get("sha")
+    if not upstream_recorded:
+        raise PreflightError("A manifest 缺少上游 SHA")
+    upstream_txt = a_dir / "upstream.txt"
+    if upstream_txt.exists() and upstream_txt.read_text().strip() != upstream_recorded:
+        raise PreflightError("a/upstream.txt 与 manifest 记录的上游 SHA 不一致")
+    current_upstream = U.upstream_sha(Path.cwd() / "upstream" / "split-prefill")
+    if current_upstream is not None and current_upstream != upstream_recorded:
+        raise PreflightError(
+            f"上游 split-prefill 版本与 A 记录不一致：{current_upstream} != {upstream_recorded}"
+        )
 
     # 已通过 A 验证的共享文件不得变化
     shared_recorded = manifest.get("shared_source_sha256", {})
@@ -191,8 +249,17 @@ def preflight_a(run: Path, research_root: Path) -> Dict[str, Any]:
     if not Path(cfg.hf_id).is_dir():
         raise PreflightError(f"模型目录不存在：{cfg.hf_id}")
 
+    a_ref = {
+        "run_id": run.name,
+        "status": "pass",
+        "config_sha256": cfg_sha,
+        "feed": cfg.query_feed,
+        "manifest_sha256": U.sha256_file(a_dir / "manifest.json"),
+        "checks_sha256": U.sha256_file(a_dir / "checks.json"),
+    }
     return {
         "a_status": a_status,
+        "a_ref": a_ref,
         "manifest": manifest,
         "checks": checks,
         "timing_rows": _read_timing_rows(run),
@@ -202,14 +269,156 @@ def preflight_a(run: Path, research_root: Path) -> Dict[str, Any]:
     }
 
 
-def require_pass(run: Path, rel_dir: str, what: str) -> Dict[str, Any]:
-    path = run / rel_dir / "status.json"
-    if not path.exists():
-        raise PreflightError(f"{what} 未完成：缺少 {path}")
-    status = U.read_json(path)
+def _check_a_ref(recorded: Dict[str, Any], pre: Dict[str, Any], what: str) -> None:
+    a_ref = pre["a_ref"]
+    for key in ("run_id", "manifest_sha256", "checks_sha256", "config_sha256", "feed"):
+        if recorded.get(key) != a_ref[key]:
+            raise PreflightError(f"{what} 记录的 A 交接字段 {key} 与当前 A 产物不一致")
+
+
+def validate_b1(run: Path, research_root: Path, pre: Dict[str, Any]) -> Dict[str, Any]:
+    """B1 → B2 交接校验：同轮实验、状态、计数、冻结噪声、样本与核心实现版本。"""
+    d = run / "b" / "smoke"
+    for name in ("cases.jsonl", "groups.jsonl", "paired.csv", "noise.json", "status.json"):
+        _require_file(d / name, f"B1 产物 b/smoke/{name}")
+    status = U.read_json(d / "status.json")
     if status.get("status") != "pass":
-        raise PreflightError(f"{what} 状态不是 pass：{status.get('status')}")
+        raise PreflightError(f"B1 状态不是 pass：{status.get('status')}")
+    if status.get("run_id") != run.name:
+        raise PreflightError(f"B1 属于其他运行目录：{status.get('run_id')} != {run.name}")
+    _check_a_ref(status.get("a_run", {}), pre, "B1")
+    counts = status.get("counts", {})
+    if (
+        counts.get("actual_cases") != B1_EXPECTED_CASES
+        or counts.get("actual_group_records") != B1_EXPECTED_GROUP_RECORDS
+        or counts.get("paired_rows") != B1_EXPECTED_PAIRED_ROWS
+    ):
+        raise PreflightError(f"B1 计数不符：{counts}")
+    hashes = status.get("hashes", {})
+    inputs = status.get("inputs", {})
+    _verify_recorded_sha(d / "cases.jsonl", inputs.get("cases_sha256"), "b/smoke/cases.jsonl")
+    _verify_recorded_sha(d / "groups.jsonl", hashes.get("groups_sha256"), "b/smoke/groups.jsonl")
+    _verify_recorded_sha(d / "paired.csv", hashes.get("paired_sha256"), "b/smoke/paired.csv")
+    noise_status = status.get("noise", {})
+    _verify_recorded_sha(d / "noise.json", noise_status.get("sha256"), "b/smoke/noise.json")
+    noise = U.read_json(d / "noise.json")
+    tau_kl = noise.get("tau_kl")
+    if (
+        noise_status.get("tau_kl") is None
+        or tau_kl != noise_status.get("tau_kl")
+        or not isinstance(tau_kl, (int, float))
+        or not math.isfinite(float(tau_kl))
+        or float(tau_kl) < TAU_KL_FLOOR
+    ):
+        raise PreflightError("B1 冻结噪声 tau_kl 与 status 记录不一致或非有限值")
+    # 原始逐头观测文件（若存在记录则核验）
+    for raw in noise.get("raw_head_observations", []):
+        rel = raw.get("path")
+        if not rel or not (run / rel).exists():
+            raise PreflightError(f"B1 逐头原始观测缺失：{rel}")
+        _verify_recorded_sha(run / rel, raw.get("sha256"), f"{rel}（在 noise.json 中记录）")
+    cases = U.read_jsonl(d / "cases.jsonl")
+    if len(cases) != B1_EXPECTED_CASES or len({c.get("case_id") for c in cases}) != B1_EXPECTED_CASES:
+        raise PreflightError(f"b/smoke/cases.jsonl 数量或唯一性异常：{len(cases)}")
+    group_rows = U.read_jsonl(d / "groups.jsonl")
+    gkeys = {(r.get("case_id"), r.get("group")) for r in group_rows}
+    if len(group_rows) != B1_EXPECTED_GROUP_RECORDS or len(gkeys) != B1_EXPECTED_GROUP_RECORDS:
+        raise PreflightError(f"b/smoke/groups.jsonl 数量或唯一性异常：{len(group_rows)}/{len(gkeys)}")
+    paired_rows = _read_csv_dicts(d / "paired.csv")
+    pids = {r.get("case_id") for r in paired_rows}
+    if len(paired_rows) != B1_EXPECTED_PAIRED_ROWS or len(pids) != B1_EXPECTED_PAIRED_ROWS:
+        raise PreflightError(f"b/smoke/paired.csv 数量或唯一性异常：{len(paired_rows)}")
+    _check_core_sources(research_root, status.get("source_sha256", {}), "B1")
+    return noise
+
+
+def validate_b2(
+    run: Path, research_root: Path, pre: Dict[str, Any], b1_noise: Dict[str, Any]
+) -> Dict[str, Any]:
+    """B2 → B3 交接校验：同轮实验、完整矩阵产物、冻结噪声与核心实现版本。"""
+    d = run / "b" / "matrix"
+    for name in ("cases.jsonl", "groups.jsonl", "paired.csv", "window-diagnostic.csv", "status.json"):
+        _require_file(d / name, f"B2 产物 b/matrix/{name}")
+    status = U.read_json(d / "status.json")
+    if status.get("status") != "pass":
+        raise PreflightError(f"B2 状态不是 pass：{status.get('status')}")
+    if status.get("run_id") != run.name:
+        raise PreflightError(f"B2 属于其他运行目录：{status.get('run_id')} != {run.name}")
+    _check_a_ref(status.get("a_run", {}), pre, "B2")
+    b1_rec = status.get("b1", {})
+    smoke_dir = run / "b" / "smoke"
+    if b1_rec.get("run_id") != run.name:
+        raise PreflightError("B2 记录的 B1 运行 ID 与当前不一致")
+    _verify_recorded_sha(
+        smoke_dir / "status.json", b1_rec.get("status_sha256"), "b/smoke/status.json（B2 记录）"
+    )
+    _verify_recorded_sha(
+        smoke_dir / "noise.json", b1_rec.get("noise_sha256"), "b/smoke/noise.json（B2 记录）"
+    )
+    current_noise_sha = U.sha256_file(smoke_dir / "noise.json")
+    if status.get("noise_sha256") != current_noise_sha:
+        raise PreflightError("B2 冻结噪声哈希与当前 B1 noise.json 不一致")
+    if status.get("tau_kl_frozen") != float(b1_noise["tau_kl"]):
+        raise PreflightError("B2 冻结 tau_kl 与 B1 noise.json 不一致")
+    counts = status.get("counts", {})
+    if (
+        counts.get("actual_cases") != B2_EXPECTED_CASES
+        or counts.get("actual_group_records") != B2_EXPECTED_GROUP_RECORDS
+        or counts.get("paired_rows") != B2_EXPECTED_PAIRED_ROWS
+        or counts.get("window_diagnostic_rows") != B2_EXPECTED_WINDOW_ROWS
+    ):
+        raise PreflightError(f"B2 计数不符：{counts}")
+    hashes = status.get("hashes", {})
+    inputs = status.get("inputs", {})
+    _verify_recorded_sha(d / "cases.jsonl", inputs.get("cases_sha256"), "b/matrix/cases.jsonl")
+    _verify_recorded_sha(d / "groups.jsonl", hashes.get("groups_sha256"), "b/matrix/groups.jsonl")
+    _verify_recorded_sha(d / "paired.csv", hashes.get("paired_sha256"), "b/matrix/paired.csv")
+    _verify_recorded_sha(
+        d / "window-diagnostic.csv", hashes.get("window_sha256"), "b/matrix/window-diagnostic.csv"
+    )
+    _validate_matrix_rows(
+        U.read_jsonl(d / "cases.jsonl"),
+        U.read_jsonl(d / "groups.jsonl"),
+        _read_csv_dicts(d / "paired.csv"),
+        _read_csv_dicts(d / "window-diagnostic.csv"),
+        raise_error=PreflightError,
+    )
+    _check_core_sources(research_root, status.get("source_sha256", {}), "B2")
     return status
+
+
+def _verify_recorded_sha(path: Path, expected: Optional[str], what: str) -> None:
+    if not expected:
+        raise PreflightError(f"{what} 缺少记录哈希")
+    actual = U.sha256_file(path)
+    if actual != expected:
+        raise PreflightError(
+            f"{what} 与记录哈希不一致：当前 {actual} != 记录 {expected}（文件被修改或来自其他运行）"
+        )
+
+
+def _check_core_sources(research_root: Path, recorded: Dict[str, str], what: str) -> None:
+    changed = [
+        rel
+        for rel in CORE_SOURCE_FILES
+        if not (research_root / rel).exists()
+        or U.sha256_file(research_root / rel) != recorded.get(rel)
+    ]
+    if changed:
+        raise PreflightError(
+            f"{what} 后核心实验实现/样本生成逻辑已变化：{changed}（需重跑受影响的阶段）"
+        )
+
+
+def _require_file(path: Path, what: str) -> Path:
+    if not path.exists():
+        raise PreflightError(f"{what} 缺失：{path}")
+    return path
+
+
+def _read_csv_dicts(path: Path) -> List[Dict[str, str]]:
+    with open(path, "r", encoding="utf-8") as f:
+        return list(U_csv_reader(f))
 
 
 def _refuse_existing(batch_dir: Path, names: Sequence[str]) -> None:
@@ -1089,6 +1298,95 @@ def _summarize_paired(paired_rows: Sequence[Dict[str, Any]]) -> Tuple[List[str],
 
 
 # --------------------------------------------------------------------------- 批量写出
+def _validate_matrix_rows(
+    cases: Sequence[Dict[str, Any]],
+    group_rows: Sequence[Dict[str, Any]],
+    paired_rows: Sequence[Dict[str, Any]],
+    window_rows: Sequence[Dict[str, Any]],
+    *,
+    raise_error: type = RuntimeError,
+) -> Dict[str, int]:
+    """矩阵批次完整性校验：360 样本 / 18 分层×20 / 1440 四组 / 360 配对 / 40 窗口行。"""
+    case_ids = [c.get("case_id") for c in cases]
+    if len(cases) != B2_EXPECTED_CASES or len(set(case_ids)) != B2_EXPECTED_CASES:
+        raise raise_error(
+            f"矩阵样本须为 {B2_EXPECTED_CASES} 个唯一 case_id，实际 {len(cases)}（唯一 {len(set(case_ids))}）"
+        )
+    strata: Dict[str, int] = {}
+    for case in cases:
+        if case.get("source", {}).get("evidence") != "suffix":
+            raise raise_error(f"{case.get('case_id')}: 矩阵样本 evidence 不是 suffix")
+        key = f"{case.get('kind')}-dx{case.get('delta')}-{case.get('position')}"
+        strata[key] = strata.get(key, 0) + 1
+    if len(strata) != B2_STRATA or any(v != B2_CASES_PER_STRATUM for v in strata.values()):
+        raise raise_error(f"矩阵分层不符：需 {B2_STRATA} 层×{B2_CASES_PER_STRATUM}，实际 {strata}")
+    gkeys = [(r.get("case_id"), r.get("group")) for r in group_rows]
+    if len(group_rows) != B2_EXPECTED_GROUP_RECORDS or len(set(gkeys)) != B2_EXPECTED_GROUP_RECORDS:
+        raise raise_error(
+            f"矩阵四组记录须为 {B2_EXPECTED_GROUP_RECORDS} 条唯一 (case_id,group)，实际 {len(group_rows)}"
+        )
+    by_case: Dict[Any, set] = {}
+    for cid, grp in gkeys:
+        by_case.setdefault(cid, set()).add(grp)
+    if set(by_case) != set(case_ids) or any(v != set(GROUPS) for v in by_case.values()):
+        raise raise_error("矩阵分组记录未覆盖每例四组 A/B/C/D")
+    pids = [r.get("case_id") for r in paired_rows]
+    if (
+        len(paired_rows) != B2_EXPECTED_PAIRED_ROWS
+        or len(set(pids)) != B2_EXPECTED_PAIRED_ROWS
+        or set(pids) != set(case_ids)
+    ):
+        raise raise_error(f"矩阵配对记录须为 {B2_EXPECTED_PAIRED_ROWS} 条且与 case_id 一致，实际 {len(paired_rows)}")
+    wkeys = [(r.get("case_id"), str(r.get("w"))) for r in window_rows]
+    if len(window_rows) != B2_EXPECTED_WINDOW_ROWS or len(set(wkeys)) != B2_EXPECTED_WINDOW_ROWS:
+        raise raise_error(
+            f"窗口诊断须为 {B2_EXPECTED_WINDOW_ROWS} 条唯一 (case_id,w)，实际 {len(window_rows)}"
+        )
+    return strata
+
+
+def _validate_distance_rows(
+    cases: Sequence[Dict[str, Any]],
+    group_rows: Sequence[Dict[str, Any]],
+    paired_rows: Sequence[Dict[str, Any]],
+    state_rows: Sequence[Dict[str, Any]],
+    per_kind: int,
+    distances: Sequence[int],
+    *,
+    raise_error: type = RuntimeError,
+) -> int:
+    """距离批次完整性校验：每语义每距离 per_kind 例、四组、配对与 24×(32+1) 状态行。"""
+    n_expected = per_kind * len(Bcases.MATRIX_KINDS) * len(distances)
+    case_ids = [c.get("case_id") for c in cases]
+    if len(cases) != n_expected or len(set(case_ids)) != n_expected:
+        raise raise_error(f"距离样本须为 {n_expected} 个唯一 case_id，实际 {len(cases)}")
+    buckets: Dict[Tuple[Any, Any], List[Dict[str, Any]]] = {}
+    for case in cases:
+        if case.get("source", {}).get("evidence") != "prefix":
+            raise raise_error(f"{case.get('case_id')}: 距离样本 evidence 不是 prefix")
+        buckets.setdefault((case.get("kind"), case.get("d")), []).append(case)
+    if len(buckets) != len(Bcases.MATRIX_KINDS) * len(distances):
+        raise raise_error(f"距离样本 (语义,距离) 组合数不符：{len(buckets)}")
+    for key, items in buckets.items():
+        if len(items) != per_kind or len({c.get("task_id") for c in items}) != per_kind:
+            raise raise_error(f"距离样本 {key} 须包含 {per_kind} 个不同任务，实际 {len(items)}")
+    gkeys = [(r.get("case_id"), r.get("group")) for r in group_rows]
+    if len(group_rows) != 4 * n_expected or len(set(gkeys)) != 4 * n_expected:
+        raise raise_error(f"距离四组记录须为 {4 * n_expected} 条唯一记录，实际 {len(group_rows)}")
+    pids = [r.get("case_id") for r in paired_rows]
+    if len(paired_rows) != n_expected or len(set(pids)) != n_expected or set(pids) != set(case_ids):
+        raise raise_error(f"距离配对记录须为 {n_expected} 条且与 case_id 一致，实际 {len(paired_rows)}")
+    skeys = [
+        (r.get("case_id"), r.get("channel"), r.get("layer"), r.get("head")) for r in state_rows
+    ]
+    expected_states = n_expected * (24 * 32 + 24)
+    if len(state_rows) != expected_states or len(set(skeys)) != expected_states:
+        raise raise_error(
+            f"状态记录须为 {expected_states} 条唯一 (case_id,channel,layer,head)，实际 {len(state_rows)}"
+        )
+    return n_expected
+
+
 def _write_batch_tables(
     batch_dir: Path,
     cases: Sequence[Dict[str, Any]],
@@ -1247,14 +1545,7 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
             "actual_group_records": len(group_rows),
             "paired_rows": len(paired_rows),
         },
-        "a_run": {
-            "run_id": run.name,
-            "status": pre["a_status"]["status"],
-            "config_sha256": pre["manifest"]["config"]["sha256"],
-            "feed": pre["manifest"]["config"]["query_feed"],
-            "manifest_sha256": U.sha256_file(run / "a" / "manifest.json"),
-            "checks_sha256": U.sha256_file(run / "a" / "checks.json"),
-        },
+        "a_run": pre["a_ref"],
         "inputs": {
             "cases_sha256": cases_sha,
             "cases_path": "b/smoke/cases.jsonl",
@@ -1299,8 +1590,7 @@ def run_matrix_full(run_dir: str, research_root: str, seed: int = 42) -> int:
     names = ["cases.jsonl", "groups.jsonl", "paired.csv", "summary.csv", "window-diagnostic.csv", "status.json"]
     _refuse_existing(matrix_dir, names)
     pre = preflight_a(run, root)
-    require_pass(run, "b/smoke", "B1 冒烟")
-    noise = U.read_json(run / "b" / "smoke" / "noise.json")
+    noise = validate_b1(run, root, pre)
     cfg = ModelConfig.load(pre["config_path"])
     model, tok = R.load(pre["config_path"])
     info = R.describe(model, tok, cfg)
@@ -1308,8 +1598,8 @@ def run_matrix_full(run_dir: str, research_root: str, seed: int = 42) -> int:
 
     matrix_dir.mkdir(parents=True, exist_ok=True)
     cases = Bcases.matrix_cases(tok, seed=seed)
-    if len(cases) != 360:
-        raise RuntimeError(f"矩阵样本数 {len(cases)} != 360")
+    if len(cases) != B2_EXPECTED_CASES:
+        raise RuntimeError(f"矩阵样本数 {len(cases)} != {B2_EXPECTED_CASES}")
     U.write_jsonl(matrix_dir / "cases.jsonl", [Bcases.to_json_ready(c) for c in cases])
     cases_sha = U.sha256_file(matrix_dir / "cases.jsonl")
 
@@ -1334,37 +1624,41 @@ def run_matrix_full(run_dir: str, research_root: str, seed: int = 42) -> int:
             torch.cuda.empty_cache()
     batch_seconds = time.perf_counter() - t_batch
 
-    if len(group_rows) != 1440:
-        raise RuntimeError(f"矩阵四组记录 {len(group_rows)} != 1440")
+    strata = _validate_matrix_rows(cases, group_rows, paired_rows, window_rows)
     hashes = _write_batch_tables(matrix_dir, cases, group_rows, paired_rows)
     sum_cols, sum_rows = _summarize_paired(paired_rows)
     U.write_csv(matrix_dir / "summary.csv", sum_rows, sum_cols)
     hashes["summary_sha256"] = U.sha256_file(matrix_dir / "summary.csv")
     U.write_csv(matrix_dir / "window-diagnostic.csv", window_rows, WINDOW_COLUMNS)
-
-    # 分层计数核对：18 层 × 20 例
-    strata: Dict[str, int] = {}
-    for case in cases:
-        key = f"{case['kind']}-dx{case['delta']}-{case['position']}"
-        strata[key] = strata.get(key, 0) + 1
-    strata_ok = len(strata) == 18 and all(v == 20 for v in strata.values())
+    hashes["window_sha256"] = U.sha256_file(matrix_dir / "window-diagnostic.csv")
 
     status = {
-        "status": "pass" if strata_ok else "invalid",
+        "status": "pass",
         "run_id": run.name,
         "batch": "b2_matrix",
         "seed": seed,
         "counts": {
-            "expected_cases": 360,
+            "expected_cases": B2_EXPECTED_CASES,
             "actual_cases": len(cases),
-            "expected_group_records": 1440,
+            "expected_group_records": B2_EXPECTED_GROUP_RECORDS,
             "actual_group_records": len(group_rows),
+            "paired_rows": len(paired_rows),
             "window_diagnostic_rows": len(window_rows),
         },
         "strata": strata,
-        "strata_ok": bool(strata_ok),
+        "strata_ok": True,
         "evidence": "suffix",
+        "a_run": pre["a_ref"],
+        "b1": {
+            "run_id": run.name,
+            "status_sha256": U.sha256_file(run / "b" / "smoke" / "status.json"),
+            "noise_sha256": U.sha256_file(run / "b" / "smoke" / "noise.json"),
+            "cases_sha256": U.read_json(run / "b" / "smoke" / "status.json")
+            .get("inputs", {})
+            .get("cases_sha256"),
+        },
         "noise_sha256": U.sha256_file(run / "b" / "smoke" / "noise.json"),
+        "tau_kl_frozen": float(noise["tau_kl"]),
         "inputs": {"cases_sha256": cases_sha},
         "hashes": hashes,
         "source_sha256": U.hash_sources(
@@ -1376,8 +1670,8 @@ def run_matrix_full(run_dir: str, research_root: str, seed: int = 42) -> int:
     }
     U.write_json(matrix_dir / "status.json", status)
     _write_b_report_full(run, status, paired_rows, window_rows, noise)
-    print(json.dumps({"status": status["status"], "counts": status["counts"], "strata_ok": strata_ok}, ensure_ascii=False, indent=2))
-    return 0 if status["status"] == "pass" else 1
+    print(json.dumps({"status": status["status"], "counts": status["counts"], "strata_ok": True}, ensure_ascii=False, indent=2))
+    return 0
 
 
 # --------------------------------------------------------------------------- distance (B3)
@@ -1394,9 +1688,8 @@ def run_distance(
     names = ["cases.jsonl", "groups.jsonl", "paired.csv", "summary.csv", "states.csv", "status.json"]
     _refuse_existing(dist_dir, names)
     pre = preflight_a(run, root)
-    require_pass(run, "b/smoke", "B1 冒烟")
-    require_pass(run, "b/matrix", "B2 正式矩阵")
-    noise = U.read_json(run / "b" / "smoke" / "noise.json")
+    noise = validate_b1(run, root, pre)
+    b2_status = validate_b2(run, root, pre, noise)
     tau_kl = float(noise["tau_kl"])
     cfg = ModelConfig.load(pre["config_path"])
     model, tok = R.load(pre["config_path"])
@@ -1462,14 +1755,9 @@ def run_distance(
             torch.cuda.empty_cache()
     batch_seconds = time.perf_counter() - t_batch
 
-    n_cases_expected = per_kind * len(Bcases.MATRIX_KINDS) * len(distances)
-    if len(cases) != n_cases_expected:
-        raise RuntimeError(f"距离样本数 {len(cases)} != {n_cases_expected}")
-    if len(group_rows) != 4 * len(cases):
-        raise RuntimeError(f"四组记录 {len(group_rows)} != {4 * len(cases)}")
-    expected_states = len(cases) * (24 * 32 + 24)
-    if len(state_rows) != expected_states:
-        raise RuntimeError(f"状态记录 {len(state_rows)} != {expected_states}")
+    n_cases_expected = _validate_distance_rows(
+        cases, group_rows, paired_rows, state_rows, per_kind, list(distances)
+    )
 
     extra_cols = [
         "cross_len_ab_kl",
@@ -1493,13 +1781,21 @@ def run_distance(
         "counts": {
             "expected_cases": n_cases_expected,
             "actual_cases": len(cases),
-            "expected_group_records": 4 * len(cases),
+            "expected_group_records": 4 * n_cases_expected,
             "actual_group_records": len(group_rows),
-            "expected_state_records": expected_states,
+            "paired_rows": len(paired_rows),
+            "expected_state_records": n_cases_expected * (24 * 32 + 24),
             "actual_state_records": len(state_rows),
         },
         "evidence": "prefix",
         "tau_kl_frozen": tau_kl,
+        "a_run": pre["a_ref"],
+        "b2": {
+            "run_id": run.name,
+            "status_sha256": U.sha256_file(run / "b" / "matrix" / "status.json"),
+            "cases_sha256": b2_status.get("inputs", {}).get("cases_sha256"),
+            "noise_sha256": U.sha256_file(run / "b" / "smoke" / "noise.json"),
+        },
         "cross_length_d0_affected": affected_tasks,
         "cross_length_d0_note": "d=0 两对跨长度差异超过冻结 τKL 的任务需先排查位置与执行路径，未解释前不用于选型。",
         "noise_sha256": U.sha256_file(run / "b" / "smoke" / "noise.json"),

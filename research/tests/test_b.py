@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -603,6 +604,655 @@ class TestMeasureLogic(unittest.TestCase):
             U.write_json(run / "a" / "manifest.json", manifest)
             with self.assertRaises(Bm.PreflightError):
                 Bm.preflight_a(run, fixtures.RESEARCH_ROOT)
+
+
+# --------------------------------------------------------------------------- 阶段交接与批次夹具
+def build_fixture_run(run: Path, research_root: Path, with_b2: bool = True) -> None:
+    """构造一份结构完整、哈希自洽的合成运行目录（不含真实推理）。"""
+    cfg_src = research_root / "configs" / "4b.yaml"
+    a = run / "a"
+    a.mkdir(parents=True, exist_ok=True)
+    (a / "config.yaml").write_text(cfg_src.read_text())
+    cfg_sha = U.sha256_file(a / "config.yaml")
+    shared = U.shared_file_hashes(research_root)
+    sources = U.hash_sources(
+        research_root, ("noa_r0/*.py", "configs/*.yaml", "pyproject.toml", "tests/*.py")
+    )
+    upstream_sha = U.upstream_sha(Path.cwd() / "upstream" / "split-prefill") or "0" * 40
+    manifest = {
+        "run_id": run.name,
+        "seed": 42,
+        "config": {"path": "configs/4b.yaml", "sha256": cfg_sha, "query_feed": "tokenwise"},
+        "env": U.env_info(),
+        "model": {
+            "name": "qwen35-4b",
+            "hf_id": "models/qwen35-4b",
+            "model_class": R.REQUIRED_MODEL_CLASS,
+            "text_model_class": R.REQUIRED_TEXT_CLASS,
+            "dtype": "bfloat16",
+            "num_attention_layers": 8,
+            "num_recurrent_layers": 24,
+        },
+        "upstream": {"dir": "upstream/split-prefill", "sha": upstream_sha},
+        "shared_source_sha256": shared,
+        "source_sha256": sources,
+        "thresholds": {},
+    }
+    U.write_json(a / "manifest.json", manifest)
+    checks = {"run_id": run.name, "pass": True, "timing": {"question_len": 30}}
+    U.write_json(a / "checks.json", checks)
+    (a / "upstream.txt").write_text(upstream_sha + "\n")
+    timing_cols = [
+        "scenario", "history_len", "question_len", "continued_len", "generated_tokens",
+        "mode", "prefill_s", "snapshot_s", "restore_s", "continue_s", "generate_s",
+        "chunked_probe_s", "peak_mem_mb", "repeats",
+    ]
+    timing_rows = [
+        {
+            "scenario": "history_prefill", "history_len": length, "question_len": 30,
+            "continued_len": 0, "generated_tokens": 0, "mode": "tokenwise",
+            "prefill_s": 0.1, "snapshot_s": 0.001, "restore_s": 0.001, "continue_s": 0.1,
+            "generate_s": 0.0, "chunked_probe_s": 0.05, "peak_mem_mb": 100.0, "repeats": 3,
+        }
+        for length in (256, 1024, 1088, 1280, 2048, 4096, 4864)
+    ]
+    U.write_csv(a / "timing.csv", timing_rows, timing_cols)
+    a_status = {
+        "status": "pass",
+        "run_id": run.name,
+        "feed": "tokenwise",
+        "manifest_sha256": U.sha256_file(a / "manifest.json"),
+        "checks_sha256": U.sha256_file(a / "checks.json"),
+        "budget": {
+            "matrix": {"hours": 1.0},
+            "distance": {"hours": 0.5},
+            "total_hours": 1.5,
+            "available_hours": 40.0,
+            "reserved_total_hours": 14.0,
+        },
+    }
+    U.write_json(a / "status.json", a_status)
+    a_ref = {
+        "run_id": run.name,
+        "status": "pass",
+        "config_sha256": cfg_sha,
+        "feed": "tokenwise",
+        "manifest_sha256": a_status["manifest_sha256"],
+        "checks_sha256": a_status["checks_sha256"],
+    }
+
+    smoke = run / "b" / "smoke"
+    smoke.mkdir(parents=True, exist_ok=True)
+    U.write_jsonl(smoke / "cases.jsonl", [{"case_id": f"smoke-{i:02d}"} for i in range(20)])
+    U.write_jsonl(
+        smoke / "groups.jsonl",
+        [{"case_id": f"smoke-{i:02d}", "group": g} for i in range(20) for g in ("A", "B", "C", "D")],
+    )
+    U.write_csv(smoke / "paired.csv", [{"case_id": f"smoke-{i:02d}"} for i in range(20)], ["case_id"])
+    U.write_json(smoke / "noise.json", {"tau_kl": 0.01, "tau_head": {}, "undetermined_heads": []})
+    b1_status = {
+        "status": "pass",
+        "run_id": run.name,
+        "batch": "b1_smoke",
+        "seed": 42,
+        "counts": {
+            "expected_cases": 20,
+            "actual_cases": 20,
+            "expected_group_records": 80,
+            "actual_group_records": 80,
+            "paired_rows": 20,
+        },
+        "a_run": a_ref,
+        "inputs": {"cases_sha256": U.sha256_file(smoke / "cases.jsonl")},
+        "hashes": {
+            "groups_sha256": U.sha256_file(smoke / "groups.jsonl"),
+            "paired_sha256": U.sha256_file(smoke / "paired.csv"),
+        },
+        "source_sha256": sources,
+        "noise": {"tau_kl": 0.01, "path": "b/smoke/noise.json", "sha256": U.sha256_file(smoke / "noise.json")},
+        "failures": [],
+    }
+    U.write_json(smoke / "status.json", b1_status)
+
+    if with_b2:
+        matrix = run / "b" / "matrix"
+        matrix.mkdir(parents=True, exist_ok=True)
+        mcases = []
+        for ti in range(20):
+            for kind in ("EVICT", "RETRACT"):
+                for delta in (64, 256, 1024):
+                    for p_len, pos in ((128, "front"), (512, "mid"), (896, "back")):
+                        mcases.append(
+                            {
+                                "task_id": f"t{ti:02d}",
+                                "case_id": f"m{ti:02d}-{kind}-dx{delta}-p{p_len}",
+                                "kind": kind,
+                                "delta": delta,
+                                "position": pos,
+                                "d": 1024 - p_len,
+                                "source": {"evidence": "suffix"},
+                            }
+                        )
+        U.write_jsonl(matrix / "cases.jsonl", mcases)
+        U.write_jsonl(
+            matrix / "groups.jsonl",
+            [{"case_id": c["case_id"], "group": g} for c in mcases for g in ("A", "B", "C", "D")],
+        )
+        U.write_csv(matrix / "paired.csv", [{"case_id": c["case_id"]} for c in mcases], ["case_id"])
+        window_cases = [
+            c for c in mcases if int(c["task_id"][1:]) < 10 and c["delta"] == 256 and c["d"] == 512
+        ]
+        wrows = [{"case_id": c["case_id"], "w": w} for c in window_cases for w in (64, 256)]
+        U.write_csv(matrix / "window-diagnostic.csv", wrows, ["case_id", "w"])
+        strata = {}
+        for c in mcases:
+            key = f"{c['kind']}-dx{c['delta']}-{c['position']}"
+            strata[key] = strata.get(key, 0) + 1
+        matrix_status = {
+            "status": "pass",
+            "run_id": run.name,
+            "batch": "b2_matrix",
+            "seed": 42,
+            "counts": {
+                "expected_cases": 360,
+                "actual_cases": 360,
+                "expected_group_records": 1440,
+                "actual_group_records": 1440,
+                "paired_rows": 360,
+                "window_diagnostic_rows": 40,
+            },
+            "strata": strata,
+            "strata_ok": True,
+            "evidence": "suffix",
+            "a_run": a_ref,
+            "b1": {
+                "run_id": run.name,
+                "status_sha256": U.sha256_file(smoke / "status.json"),
+                "noise_sha256": U.sha256_file(smoke / "noise.json"),
+                "cases_sha256": b1_status["inputs"]["cases_sha256"],
+            },
+            "noise_sha256": U.sha256_file(smoke / "noise.json"),
+            "tau_kl_frozen": 0.01,
+            "inputs": {"cases_sha256": U.sha256_file(matrix / "cases.jsonl")},
+            "hashes": {
+                "groups_sha256": U.sha256_file(matrix / "groups.jsonl"),
+                "paired_sha256": U.sha256_file(matrix / "paired.csv"),
+                "window_sha256": U.sha256_file(matrix / "window-diagnostic.csv"),
+            },
+            "source_sha256": sources,
+            "failures": [],
+        }
+        U.write_json(matrix / "status.json", matrix_status)
+
+
+class TestStageHandoffIntegrity(unittest.TestCase):
+    """P1-2 阶段交接完整性：A→B1、B1→B2、B2→B3 的正负例。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = fixtures.RESEARCH_ROOT
+
+    def _fixture(self, tmp: str, name: str = "run-valid", with_b2: bool = True) -> Path:
+        run = Path(tmp) / name
+        build_fixture_run(run, self.root, with_b2=with_b2)
+        return run
+
+    def test_valid_fixture_passes_all_handoffs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self._fixture(tmp)
+            pre = Bm.preflight_a(run, self.root)
+            self.assertEqual(pre["a_ref"]["run_id"], run.name)
+            noise = Bm.validate_b1(run, self.root, pre)
+            self.assertEqual(noise["tau_kl"], 0.01)
+            status = Bm.validate_b2(run, self.root, pre, noise)
+            self.assertEqual(status["counts"]["actual_cases"], 360)
+
+    def test_preflight_a_negative_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 错误 RUN_ID（同内容不同目录名）
+            run = self._fixture(tmp, "run-original")
+            moved = Path(tmp) / "run-renamed"
+            shutil.copytree(run, moved)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.preflight_a(moved, self.root)
+
+            # 非 pass 状态
+            run2 = self._fixture(tmp, "run-nonpass")
+            status = U.read_json(run2 / "a" / "status.json")
+            status["status"] = "invalid"
+            U.write_json(run2 / "a" / "status.json", status)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.preflight_a(run2, self.root)
+
+            # 缺失必要文件
+            run3 = self._fixture(tmp, "run-missing")
+            (run3 / "a" / "checks.json").unlink()
+            with self.assertRaises(Bm.PreflightError):
+                Bm.preflight_a(run3, self.root)
+
+            # manifest 被篡改（哈希不符）
+            run4 = self._fixture(tmp, "run-tamper")
+            (run4 / "a" / "manifest.json").write_text(
+                (run4 / "a" / "manifest.json").read_text() + " "
+            )
+            with self.assertRaises(Bm.PreflightError):
+                Bm.preflight_a(run4, self.root)
+
+            # 配置变化
+            run5 = self._fixture(tmp, "run-cfg")
+            (run5 / "a" / "config.yaml").write_text(
+                (run5 / "a" / "config.yaml").read_text() + "\n"
+            )
+            with self.assertRaises(Bm.PreflightError):
+                Bm.preflight_a(run5, self.root)
+
+            # 已验证共享实现变化（manifest 与 status 哈希自洽，但记录值与当前文件不符）
+            run6 = self._fixture(tmp, "run-shared")
+            manifest = U.read_json(run6 / "a" / "manifest.json")
+            manifest["shared_source_sha256"]["noa_r0/runtime.py"] = "0" * 64
+            U.write_json(run6 / "a" / "manifest.json", manifest)
+            status6 = U.read_json(run6 / "a" / "status.json")
+            status6["manifest_sha256"] = U.sha256_file(run6 / "a" / "manifest.json")
+            U.write_json(run6 / "a" / "status.json", status6)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.preflight_a(run6, self.root)
+
+    def test_validate_b1_negative_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self._fixture(tmp, "run-b1")
+            pre = Bm.preflight_a(run, self.root)
+            noise = U.read_json(run / "b" / "smoke" / "noise.json")
+
+            def fresh(name: str) -> Path:
+                return self._fixture(tmp, name)
+
+            # 篡改 noise.json（保留旧 SHA）→ 拒绝
+            r = fresh("run-noise")
+            p = r / "b" / "smoke" / "noise.json"
+            n = U.read_json(p)
+            n["tau_kl"] = 1.0
+            U.write_json(p, n)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(r, self.root, Bm.preflight_a(r, self.root))
+
+            # 修改冻结样本 → 拒绝
+            r = fresh("run-cases")
+            with open(r / "b" / "smoke" / "cases.jsonl", "a") as f:
+                f.write(json.dumps({"case_id": "smoke-xx"}) + "\n")
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(r, self.root, Bm.preflight_a(r, self.root))
+
+            # B1 非 pass
+            r = fresh("run-b1-nonpass")
+            st = U.read_json(r / "b" / "smoke" / "status.json")
+            st["status"] = "invalid"
+            U.write_json(r / "b" / "smoke" / "status.json", st)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(r, self.root, Bm.preflight_a(r, self.root))
+
+            # 缺失必要文件
+            r = fresh("run-b1-missing")
+            (r / "b" / "smoke" / "groups.jsonl").unlink()
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(r, self.root, Bm.preflight_a(r, self.root))
+
+            # B1 计数不符
+            r = fresh("run-b1-counts")
+            st = U.read_json(r / "b" / "smoke" / "status.json")
+            st["counts"]["actual_group_records"] = 79
+            U.write_json(r / "b" / "smoke" / "status.json", st)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(r, self.root, Bm.preflight_a(r, self.root))
+
+            # B1 属于其他运行目录
+            r = fresh("run-b1-runid")
+            st = U.read_json(r / "b" / "smoke" / "status.json")
+            st["run_id"] = "other-run"
+            U.write_json(r / "b" / "smoke" / "status.json", st)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(r, self.root, Bm.preflight_a(r, self.root))
+
+            # A 交接字段不一致
+            r = fresh("run-b1-aref")
+            st = U.read_json(r / "b" / "smoke" / "status.json")
+            st["a_run"]["checks_sha256"] = "0" * 64
+            U.write_json(r / "b" / "smoke" / "status.json", st)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(r, self.root, Bm.preflight_a(r, self.root))
+
+            # B1 后核心实现变化
+            r = fresh("run-b1-src")
+            st = U.read_json(r / "b" / "smoke" / "status.json")
+            st["source_sha256"]["noa_r0/cases.py"] = "0" * 64
+            U.write_json(r / "b" / "smoke" / "status.json", st)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b1(r, self.root, Bm.preflight_a(r, self.root))
+
+            # 合法夹具仍通过
+            self.assertEqual(Bm.validate_b1(run, self.root, pre)["tau_kl"], noise["tau_kl"])
+
+    def test_validate_b2_negative_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # status 仅声明 pass 且无矩阵结果
+            run = self._fixture(tmp, "run-b2-empty", with_b2=False)
+            pre = Bm.preflight_a(run, self.root)
+            noise = Bm.validate_b1(run, self.root, pre)
+            matrix = run / "b" / "matrix"
+            matrix.mkdir(parents=True)
+            U.write_json(matrix / "status.json", {"status": "pass", "run_id": run.name})
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b2(run, self.root, pre, noise)
+
+            def fresh(name: str) -> Path:
+                r = self._fixture(tmp, name)
+                return r
+
+            # 数据不完整但 status 声明 pass（计数不符）
+            r = fresh("run-b2-counts")
+            st = U.read_json(r / "b" / "matrix" / "status.json")
+            st["counts"]["actual_cases"] = 300
+            U.write_json(r / "b" / "matrix" / "status.json", st)
+            p = Bm.preflight_a(r, self.root)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b2(r, self.root, p, Bm.validate_b1(r, self.root, p))
+
+            # 冻结样本/配对表被修改
+            r = fresh("run-b2-tamper")
+            with open(r / "b" / "matrix" / "paired.csv", "a") as f:
+                f.write("extra,row\n")
+            p = Bm.preflight_a(r, self.root)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b2(r, self.root, p, Bm.validate_b1(r, self.root, p))
+
+            # B2 来自其他运行目录
+            r = fresh("run-b2-runid")
+            st = U.read_json(r / "b" / "matrix" / "status.json")
+            st["run_id"] = "other-run"
+            U.write_json(r / "b" / "matrix" / "status.json", st)
+            p = Bm.preflight_a(r, self.root)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b2(r, self.root, p, Bm.validate_b1(r, self.root, p))
+
+            # 冻结噪声 tau 与 B1 不一致
+            r = fresh("run-b2-tau")
+            st = U.read_json(r / "b" / "matrix" / "status.json")
+            st["tau_kl_frozen"] = 0.5
+            U.write_json(r / "b" / "matrix" / "status.json", st)
+            p = Bm.preflight_a(r, self.root)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b2(r, self.root, p, Bm.validate_b1(r, self.root, p))
+
+            # B1 noise.json 被整体替换后 B2 记录失效
+            r = fresh("run-b2-noise")
+            np_ = r / "b" / "smoke" / "noise.json"
+            n = U.read_json(np_)
+            n["tau_kl"] = 0.02
+            U.write_json(np_, n)
+            b1st = U.read_json(r / "b" / "smoke" / "status.json")
+            b1st["noise"]["tau_kl"] = 0.02
+            b1st["noise"]["sha256"] = U.sha256_file(np_)
+            U.write_json(r / "b" / "smoke" / "status.json", b1st)
+            p = Bm.preflight_a(r, self.root)
+            b1_noise = Bm.validate_b1(r, self.root, p)
+            with self.assertRaises(Bm.PreflightError):
+                Bm.validate_b2(r, self.root, p, b1_noise)
+
+            # 合法夹具通过
+            r = fresh("run-b2-ok")
+            p = Bm.preflight_a(r, self.root)
+            b1_noise = Bm.validate_b1(r, self.root, p)
+            self.assertEqual(Bm.validate_b2(r, self.root, p, b1_noise)["counts"]["actual_cases"], 360)
+
+    def test_batch_runners_refuse_existing_without_touching_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run-existing"
+            for rel, entry in (
+                ("b/smoke", "cases.jsonl"),
+                ("b/matrix", "cases.jsonl"),
+                ("b/distance", "cases.jsonl"),
+            ):
+                d = run / rel
+                d.mkdir(parents=True)
+                (d / entry).write_text("existing\n")
+                before = {p.name: U.sha256_file(p) for p in sorted(d.iterdir())}
+                fn = {
+                    "b/smoke": lambda: Bm.run_smoke(str(run), str(self.root)),
+                    "b/matrix": lambda: Bm.run_matrix_full(str(run), str(self.root)),
+                    "b/distance": lambda: Bm.run_distance(str(run), str(self.root)),
+                }[rel]
+                with self.assertRaises(Bm.PreflightError):
+                    fn()
+                after = {p.name: U.sha256_file(p) for p in sorted(d.iterdir())}
+                self.assertEqual(before, after)
+            self.assertFalse((run / "a").exists())
+
+
+class TestBatchLogic(unittest.TestCase):
+    """四.3 批次编排校验、结果写出与汇总逻辑（小规模夹具，不放宽正式数量要求）。"""
+
+    @staticmethod
+    def _matrix_rows():
+        cases = []
+        for ti in range(20):
+            for kind in ("EVICT", "RETRACT"):
+                for delta in (64, 256, 1024):
+                    for p_len, pos in ((128, "front"), (512, "mid"), (896, "back")):
+                        cases.append(
+                            {
+                                "task_id": f"t{ti:02d}",
+                                "case_id": f"m{ti:02d}-{kind}-dx{delta}-p{p_len}",
+                                "kind": kind,
+                                "delta": delta,
+                                "position": pos,
+                                "d": 1024 - p_len,
+                                "source": {"evidence": "suffix"},
+                            }
+                        )
+        groups = [{"case_id": c["case_id"], "group": g} for c in cases for g in ("A", "B", "C", "D")]
+        paired = [{"case_id": c["case_id"]} for c in cases]
+        window_cases = [
+            c for c in cases if int(c["task_id"][1:]) < 10 and c["delta"] == 256 and c["d"] == 512
+        ]
+        window = [{"case_id": c["case_id"], "w": w} for c in window_cases for w in (64, 256)]
+        return cases, groups, paired, window
+
+    def test_matrix_row_validator(self):
+        cases, groups, paired, window = self._matrix_rows()
+        strata = Bm._validate_matrix_rows(cases, groups, paired, window)
+        self.assertEqual(len(strata), 18)
+        self.assertTrue(all(v == 20 for v in strata.values()))
+        with self.assertRaises(RuntimeError):
+            Bm._validate_matrix_rows(cases[:-1], groups, paired, window)
+        with self.assertRaises(RuntimeError):
+            Bm._validate_matrix_rows(cases, groups[:-1], paired, window)
+        with self.assertRaises(RuntimeError):
+            Bm._validate_matrix_rows(cases, groups, paired[:-1], window)
+        with self.assertRaises(RuntimeError):
+            Bm._validate_matrix_rows(cases, groups + [groups[0]], paired, window)
+        with self.assertRaises(RuntimeError):
+            Bm._validate_matrix_rows(cases, groups, paired, window[:-1])
+        bad = [dict(c) for c in cases]
+        bad[0]["source"] = {"evidence": "prefix"}
+        with self.assertRaises(RuntimeError):
+            Bm._validate_matrix_rows(bad, groups, paired, window)
+
+    def test_distance_row_validator(self):
+        per_kind, distances = 2, (0, 64)
+        cases, groups, paired, states = [], [], [], []
+        for kind in ("EVICT", "RETRACT"):
+            for d in distances:
+                for ti in range(per_kind):
+                    cid = f"dist-{kind}-d{d}-t{ti}"
+                    cases.append(
+                        {
+                            "case_id": cid,
+                            "task_id": f"t{ti:02d}",
+                            "kind": kind,
+                            "d": d,
+                            "source": {"evidence": "prefix"},
+                        }
+                    )
+                    paired.append({"case_id": cid})
+                    for g in ("A", "B", "C", "D"):
+                        groups.append({"case_id": cid, "group": g})
+                    for layer in range(24):
+                        for head in range(32):
+                            states.append(
+                                {"case_id": cid, "channel": "gdn", "layer": layer, "head": head}
+                            )
+                        states.append({"case_id": cid, "channel": "conv", "layer": layer, "head": -1})
+        n = Bm._validate_distance_rows(cases, groups, paired, states, per_kind, distances)
+        self.assertEqual(n, 8)
+        with self.assertRaises(RuntimeError):
+            Bm._validate_distance_rows(cases, groups[:-1], paired, states, per_kind, distances)
+        with self.assertRaises(RuntimeError):
+            Bm._validate_distance_rows(cases, groups, paired, states[:-1], per_kind, distances)
+        with self.assertRaises(RuntimeError):
+            Bm._validate_distance_rows(cases, groups, paired, states + [states[0]], per_kind, distances)
+        with self.assertRaises(RuntimeError):
+            Bm._validate_distance_rows(cases, groups, paired, states, per_kind, (0, 64, 256))
+
+    @staticmethod
+    def _paired_row(case_id, kind, kl_b, kl_c, kl_d, task="t00", delta=64, pos="front", d=896):
+        return {
+            "task_id": task,
+            "case_id": case_id,
+            "kind": kind,
+            "delta": delta,
+            "position": pos,
+            "d": d,
+            "evidence": "suffix",
+            "gold": "1",
+            "stale": "" if kind == "EVICT" else "2",
+            "kl_A": 0.0,
+            "kl_B": kl_b,
+            "kl_C": kl_c,
+            "kl_D": kl_d,
+            "top1_A": 0,
+            "top1_B": 0,
+            "top1_C": 0,
+            "top1_D": 0,
+            "preferred_token_A": 1,
+            "preferred_token_B": 1,
+            "preferred_token_C": 1,
+            "preferred_token_D": 1,
+            "kv_increment": kl_b,
+            "rec_increment": kl_c,
+            "joint_increment": kl_d,
+            "interaction": kl_d - kl_b - kl_c,
+        }
+
+    def test_write_batch_tables_and_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            case = {
+                "task_id": "t00",
+                "case_id": "c1",
+                "split": "explore",
+                "kind": "EVICT",
+                "prefix_ids": [1, 2],
+                "removed_ids": [3],
+                "suffix_ids": [4],
+                "query_ids": [5],
+                "gold": "1",
+                "stale": None,
+                "source": {"template": "test", "seed": 42, "evidence": "suffix", "design": "matrix"},
+                "delta": 1,
+                "d": 1,
+                "position": "front",
+            }
+            group_rows = [
+                {
+                    "case_id": "c1",
+                    "task_id": "t00",
+                    "group": g,
+                    "preferred_token_id": 1,
+                    "top1_match": 1,
+                    "top1_mismatch": 0,
+                    "kl": 0.0 if g == "A" else 0.1,
+                    "question_start_position": 3,
+                    "elapsed_s": 0.1,
+                    "restore_s": 0.01,
+                    "probe_s": 0.09,
+                    "kind": "EVICT",
+                    "delta": 1,
+                    "d": 1,
+                    "position": "front",
+                }
+                for g in ("A", "B", "C", "D")
+            ]
+            paired_rows = [self._paired_row("c1", "EVICT", 0.2, 0.1, 0.5)]
+            hashes = Bm._write_batch_tables(d, [case], group_rows, paired_rows)
+            self.assertEqual(len(U.read_jsonl(d / "cases.jsonl")), 1)
+            self.assertEqual(len(U.read_jsonl(d / "groups.jsonl")), 4)
+            self.assertEqual(len(Bm._read_csv_dicts(d / "paired.csv")), 1)
+            self.assertIn("cases_sha256", hashes)
+            # 重复主键拒绝
+            with self.assertRaises(RuntimeError):
+                Bm._write_batch_tables(d, [case, case], group_rows, paired_rows)
+            with self.assertRaises(RuntimeError):
+                Bm._write_batch_tables(d, [case], group_rows + [group_rows[0]], paired_rows)
+            with self.assertRaises(RuntimeError):
+                Bm._write_batch_tables(d, [case], group_rows, paired_rows + [paired_rows[0]])
+            with self.assertRaises(RuntimeError):
+                Bm._write_batch_tables(d, [case], group_rows, [])
+
+            # 汇总：同任务 EVICT/RETRACT 配对
+            rows = [
+                self._paired_row("e1", "EVICT", 0.2, 0.1, 0.5),
+                self._paired_row("r1", "RETRACT", 0.2, 0.3, 0.4),
+            ]
+            cols, summary = Bm._summarize_paired(rows)
+            by_slice = {r["slice"]: r for r in summary}
+            ev = by_slice["kind=EVICT"]
+            self.assertEqual(ev["n"], 1)
+            self.assertAlmostEqual(ev["kl_B_median"], 0.2, places=9)
+            self.assertAlmostEqual(ev["interaction_median"], 0.2, places=9)
+            self.assertEqual(ev["b_gt_c_count"], 1)
+            rt = by_slice["kind=RETRACT"]
+            self.assertEqual(rt["c_gt_b_count"], 1)
+            self.assertEqual(rt["interaction_neg_count"], 1)
+            pair = by_slice["paired_retract_minus_evict"]
+            self.assertEqual(pair["n"], 1)
+            self.assertAlmostEqual(pair["kl_D_median"], 0.4 - 0.5, places=9)
+            self.assertEqual(pair["paired_evict_gt_retract_count"], 1)
+
+    def test_b_report_writers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            noise = {"tau_kl": 0.01, "tau_head": {"0:0": {"tau": 0.1}}, "undetermined_heads": []}
+            rows = [
+                self._paired_row("e1", "EVICT", 0.2, 0.1, 0.5, d=0),
+                self._paired_row("r1", "RETRACT", 0.4, 0.3, 0.2, d=0),
+            ]
+            status = {
+                "status": "pass",
+                "seed": 42,
+                "counts": {
+                    "actual_cases": 2,
+                    "actual_group_records": 8,
+                    "actual_state_records": 4,
+                    "window_diagnostic_rows": 4,
+                },
+                "strata": {"EVICT-dx64-front": 1},
+                "distances": [0, 64],
+                "cross_length_d0_affected": [],
+            }
+            window_rows = [
+                {"case_id": "e1", "w": 64, "kl": 0.1},
+                {"case_id": "e1", "w": 256, "kl": 0.05},
+            ]
+            Bm._write_b_report_full(run, status, rows, window_rows, noise)
+            text = (run / "report.md").read_text()
+            self.assertIn("B2", text)
+            self.assertIn("窗口诊断", text)
+            state_rows = [
+                {"distance": 0, "kind": "EVICT", "channel": "gdn", "rel": 0.1, "num": 1.0, "den": 10.0, "layer": 0, "head": 0, "task_id": "t00"},
+                {"distance": 0, "kind": "RETRACT", "channel": "gdn", "rel": 0.2, "num": 2.0, "den": 10.0, "layer": 0, "head": 0, "task_id": "t00"},
+            ]
+            Bm._write_b_report_distance(run, status, rows, state_rows, noise)
+            text = (run / "report.md").read_text()
+            self.assertIn("B3", text)
 
 
 if __name__ == "__main__":
