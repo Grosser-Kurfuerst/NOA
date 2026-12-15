@@ -2172,6 +2172,17 @@ C_LABEL_FIELDS = (
 )
 
 
+def _token_quad_key(case: Mapping[str, Any]) -> tuple:
+    """按 Token 整数值构造不可变四元组键，兼容 Python list 与 torch.Tensor。"""
+    parts = []
+    for key in ("prefix_ids", "removed_ids", "suffix_ids", "query_ids"):
+        value = case[key]
+        if hasattr(value, "tolist"):
+            value = value.tolist()
+        parts.append(tuple(int(x) for x in value))
+    return tuple(parts)
+
+
 def run_freeze(
     run_dir: str,
     research_root: str,
@@ -2328,7 +2339,7 @@ def run_freeze(
     # 重复 Token 四元组（样本重复）直接拒绝执行
     seen_quad = {}
     for case in valid_cases:
-        quad = tuple(tuple(case[k]) for k in ("prefix_ids", "removed_ids", "suffix_ids", "query_ids"))
+        quad = _token_quad_key(case)
         if quad in seen_quad:
             raise TracesInvalidError(
                 f"invalid: 样本 Token 四元组重复：{case['case_id']} 与 {seen_quad[quad]}"
@@ -3538,7 +3549,7 @@ def _validate_frozen_structure(
         raise TracesInvalidError(f"invalid: 冻结有效任务数 {n_total} > {MAX_VALID_TASKS}")
     quads = set()
     for c in all_cases:
-        quad = tuple(tuple(c[k]) for k in ("prefix_ids", "removed_ids", "suffix_ids", "query_ids"))
+        quad = _token_quad_key(c)
         if quad in quads:
             raise TracesInvalidError(f"invalid: 冻结文件存在重复 Token 四元组：{c['case_id']}")
         quads.add(quad)

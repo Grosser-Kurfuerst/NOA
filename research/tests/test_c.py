@@ -1601,6 +1601,113 @@ class TestTracePipeline(unittest.TestCase):
                     )
 
 
+    def test_token_quad_key_and_evaluate_duplicate_detection(self):
+        base = {"prefix_ids": [1, 2, 3], "removed_ids": [4, 5], "suffix_ids": [6, 7], "query_ids": [8]}
+        tensor_case = {k: torch.tensor(v, dtype=torch.long) for k, v in base.items()}
+        self.assertEqual(T._token_quad_key(base), T._token_quad_key(tensor_case))
+        a = torch.tensor([1, 2], dtype=torch.long)
+        b = torch.tensor([1, 2], dtype=torch.long)
+        self.assertIsNot(a, b)
+        self.assertEqual(T._token_quad_key(dict(base, prefix_ids=a)), T._token_quad_key(dict(base, prefix_ids=b)))
+        self.assertEqual(len({T._token_quad_key(dict(base, prefix_ids=a)), T._token_quad_key(dict(base, prefix_ids=b))}), 1)
+        changed = dict(base, prefix_ids=[1, 2, 4])
+        self.assertNotEqual(T._token_quad_key(base), T._token_quad_key(changed))
+
+        tau = 0.002371016424149275
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            parquet = tmp / "data" / "trajectories.parquet"
+            parquet.parent.mkdir(parents=True)
+            labels_by_class = _build_51_dataset(parquet)
+            synth_sha = T.file_sha(parquet)
+            preflight = _synthetic_preflight_stub(tau=tau, tokenizer=self.tok)
+            root = str(fixtures.RESEARCH_ROOT)
+            run = tmp / "runs" / "dup-tensor"
+            _prepare_synthetic_run(run, parquet)
+            labels = (
+                labels_by_class["EVICT/redundant"][:10]
+                + labels_by_class["RETRACT/clean"][:10]
+                + labels_by_class["RETRACT/coupled"][:10]
+            )
+            _write_labels(run, labels)
+            c_dir = run / "c"
+            manifest_path = c_dir / "manifest.json"
+            with patch.object(T, "DATASET_SHA256", synth_sha):
+                rc = T.run_freeze(
+                    str(run), root, labels_path=str(c_dir / "labels.jsonl"),
+                    seed=42, preflight=preflight, tokenizer=self.tok,
+                )
+                self.assertEqual(rc, 0)
+                manifest_orig = manifest_path.read_text(encoding="utf-8")
+
+                def assert_rejected_before_runner():
+                    called = []
+
+                    def _runner(case):
+                        called.append(case["case_id"])
+                        raise AssertionError("runner must not be called for duplicate tokens")
+
+                    with self.assertRaises(T.TracesInvalidError) as ctx:
+                        T.run_evaluate(
+                            str(run), root, split="explore", max_new_tokens=32,
+                            preflight=preflight, runner=_runner,
+                        )
+                    self.assertIn("重复 Token 四元组", str(ctx.exception))
+                    self.assertEqual(called, [])
+                    for fn in ("groups.jsonl", "paired.csv", "metrics.csv", "status.json"):
+                        self.assertFalse((c_dir / fn).exists(), f"应拒绝写出 {fn}")
+
+                # 跨集合（explore 与 holdout）内容重复：保留不同 task_id/case_id，仅复制 P/X/S/Q
+                holdout_path = c_dir / "holdout.jsonl"
+                holdout_rows = [json.loads(l) for l in holdout_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+                explore_rows = [json.loads(l) for l in (c_dir / "explore.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+                src = next(r for r in explore_rows if r["case_id"] != holdout_rows[0]["case_id"])
+                tampered_holdout = [dict(r) for r in holdout_rows]
+                self.assertNotEqual(tampered_holdout[0]["task_id"], src["task_id"])
+                self.assertNotEqual(tampered_holdout[0]["case_id"], src["case_id"])
+                for k in ("prefix_ids", "removed_ids", "suffix_ids", "query_ids"):
+                    tampered_holdout[0][k] = list(src[k])
+                with open(holdout_path, "w", encoding="utf-8") as f:
+                    for r in tampered_holdout:
+                        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                m = json.loads(manifest_orig)
+                m["hashes"]["holdout"]["sha256"] = T.file_sha(holdout_path)
+                manifest_path.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+                assert_rejected_before_runner()
+                with open(holdout_path, "w", encoding="utf-8") as f:
+                    for r in holdout_rows:
+                        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                manifest_path.write_text(manifest_orig, encoding="utf-8")
+
+                # explore 内重复：两个不同 task_id/case_id，仅复制 Token 内容
+                explore_path = c_dir / "explore.jsonl"
+                tampered_explore = [dict(r) for r in explore_rows]
+                self.assertNotEqual(tampered_explore[0]["task_id"], tampered_explore[1]["task_id"])
+                for k in ("prefix_ids", "removed_ids", "suffix_ids", "query_ids"):
+                    tampered_explore[1][k] = list(tampered_explore[0][k])
+                with open(explore_path, "w", encoding="utf-8") as f:
+                    for r in tampered_explore:
+                        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                m = json.loads(manifest_orig)
+                m["hashes"]["explore"]["sha256"] = T.file_sha(explore_path)
+                manifest_path.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+                assert_rejected_before_runner()
+                with open(explore_path, "w", encoding="utf-8") as f:
+                    for r in explore_rows:
+                        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                manifest_path.write_text(manifest_orig, encoding="utf-8")
+
+                # 恢复原始内容后，默认 30 条合成实验仍正常通过
+                rc = T.run_evaluate(
+                    str(run), root, split="explore", max_new_tokens=32,
+                    preflight=preflight, runner=_synthetic_outcome_runner,
+                )
+                self.assertEqual(rc, 0)
+                status = U.read_json(c_dir / "status.json")
+                self.assertEqual(status["status"], "pass")
+                self.assertEqual(status["counts"]["explore_cases"], 24)
+
+
 class TestHypothesisStatistics(unittest.TestCase):
     @staticmethod
     def _row(cid, kind="EVICT", subtype="redundant", **kw):
