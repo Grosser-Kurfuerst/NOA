@@ -99,6 +99,10 @@ FAMILIES: Dict[str, Dict[str, str]] = {
             ("6060", "5050"),
             ("7443", "6443"),
             ("5500", "5000"),
+            ("7143", "6143"),
+            ("6500", "6000"),
+            ("8321", "7321"),
+            ("4004", "3003"),
         ),
     },
     "tests": {
@@ -129,14 +133,18 @@ FAMILIES: Dict[str, Dict[str, str]] = {
             "superseded and no longer valid."
         ),
         "value_pairs": (
-            ("3", "7"),
-            ("2", "8"),
-            ("1", "9"),
-            ("4", "7"),
-            ("5", "8"),
-            ("6", "9"),
-            ("2", "5"),
-            ("3", "8"),
+            ("1", "2"),
+            ("2", "3"),
+            ("3", "4"),
+            ("4", "5"),
+            ("5", "6"),
+            ("6", "7"),
+            ("7", "8"),
+            ("8", "9"),
+            ("9", "1"),
+            ("11", "19"),
+            ("12", "17"),
+            ("14", "18"),
         ),
     },
     "batch": {
@@ -169,11 +177,14 @@ FAMILIES: Dict[str, Dict[str, str]] = {
         "value_pairs": (
             ("48", "16"),
             ("64", "32"),
-            ("96", "32"),
-            ("128", "64"),
-            ("256", "128"),
-            ("24", "8"),
-            ("512", "256"),
+            ("96", "48"),
+            ("24", "96"),
+            ("128", "256"),
+            ("256", "192"),
+            ("512", "384"),
+            ("384", "128"),
+            ("160", "192"),
+            ("768", "384"),
         ),
     },
 }
@@ -298,19 +309,27 @@ class Filler:
 
 # --------------------------------------------------------------------------- 基础任务
 def build_base_tasks(tokenizer, seed: int = DEFAULT_SEED, n: int = N_TASKS) -> List[BaseTask]:
+    """确定性生成 n 个基础任务；同类任务无放回抽取取值对，保证每任务 gold 互不相同。"""
     rng = random.Random(seed)
+    pools: Dict[str, List[Tuple[str, str]]] = {}
     tasks: List[BaseTask] = []
     for idx in range(n):
         family = FAMILY_ORDER[idx % len(FAMILY_ORDER)]
-        spec = FAMILIES[family]
-        candidates = [
-            (g, s)
-            for g, s in spec["value_pairs"]
-            if encode_len(tokenizer, g) == encode_len(tokenizer, s)
-        ]
-        if not candidates:
-            raise RuntimeError(f"family {family} 没有等长取值对")
-        gold, stale = candidates[rng.randrange(len(candidates))]
+        if family not in pools:
+            spec = FAMILIES[family]
+            candidates = [
+                (g, s)
+                for g, s in spec["value_pairs"]
+                if encode_len(tokenizer, g) == encode_len(tokenizer, s) and g != s
+            ]
+            if not candidates:
+                raise RuntimeError(f"family {family} 没有等长取值对")
+            rng.shuffle(candidates)
+            pools[family] = candidates
+        pool = pools[family]
+        if not pool:
+            raise RuntimeError(f"family {family} 可用取值对不足（需要更多不同取值）")
+        gold, stale = pool.pop()
         tasks.append(BaseTask(index=idx, task_id=f"t{idx:02d}", family=family, gold=gold, stale=stale))
     return tasks
 
@@ -475,6 +494,7 @@ def matrix_cases(
                     )
                     _verify_matrix_case(case, task)
                     cases.append(case)
+    assert_unique_token_quadruples(cases, "matrix")
     return cases
 
 
@@ -576,6 +596,7 @@ def distance_cases(
                 )
                 _verify_distance_case(case, task)
                 cases.append(case)
+    assert_unique_token_quadruples(cases, "distance")
     return cases
 
 
@@ -590,6 +611,24 @@ def _verify_distance_case(case: Dict[str, Any], task: BaseTask) -> None:
         raise ValueError(f"{case['case_id']}: RETRACT 需要不同的 stale")
     if case["kind"] == "EVICT" and case["stale"] is not None:
         raise ValueError(f"{case['case_id']}: EVICT 的 stale 必须为 null")
+
+
+# --------------------------------------------------------------------------- 唯一性检查
+def token_quadruple_key(case: Dict[str, Any]) -> Tuple[Tuple[int, ...], ...]:
+    """真实 Token 内容唯一性键：(P, X, S, Q)，不含 task_id/case_id 等元数据。"""
+    return tuple(tuple(int(t) for t in case[name]) for name in ("prefix_ids", "removed_ids", "suffix_ids", "query_ids"))
+
+
+def assert_unique_token_quadruples(cases: Sequence[Dict[str, Any]], label: str) -> None:
+    """拒绝 Token 内容重复的样本（仅按 case_id 去重不足）。"""
+    seen: Dict[Tuple[Tuple[int, ...], ...], str] = {}
+    for case in cases:
+        key = token_quadruple_key(case)
+        if key in seen:
+            raise ValueError(
+                f"{label}: {case['case_id']} 与 {seen[key]} 的 (P,X,S,Q) Token 内容完全重复"
+            )
+        seen[key] = case["case_id"]
 
 
 # --------------------------------------------------------------------------- 冒烟子集

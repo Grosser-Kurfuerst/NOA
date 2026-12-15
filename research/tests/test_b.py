@@ -276,6 +276,81 @@ class TestCases(unittest.TestCase):
             self.assertEqual(len(old_ids), len(edited_ids) + c["delta"])
             self.assertEqual(len(c["query_ids"]) > 0, True)
 
+    # ---- P0-1 回归：基础任务与真实 Token 输入唯一性 ----
+    def test_base_tasks_have_distinct_gold_per_family(self):
+        tasks = Bc.build_base_tasks(self.tok, seed=42, n=Bc.N_TASKS)
+        self.assertEqual(len(tasks), 20)
+        self.assertEqual(len({t.task_id for t in tasks}), 20)
+        by_family = {}
+        for t in tasks:
+            by_family.setdefault(t.family, []).append(t)
+            self.assertIsNotNone(t.stale)
+            self.assertNotEqual(t.gold, t.stale)
+            self.assertEqual(
+                Bc.encode_len(self.tok, t.gold), Bc.encode_len(self.tok, t.stale)
+            )
+        self.assertEqual(len(by_family), 3)
+        for family, items in by_family.items():
+            golds = [t.gold for t in items]
+            self.assertEqual(len(golds), len(set(golds)), f"family {family} gold 重复: {golds}")
+        # 确定性
+        again = Bc.build_base_tasks(self.tok, seed=42, n=Bc.N_TASKS)
+        self.assertEqual([(t.task_id, t.family, t.gold, t.stale) for t in tasks],
+                         [(t.task_id, t.family, t.gold, t.stale) for t in again])
+
+    def test_matrix_token_uniqueness(self):
+        keys = [Bc.token_quadruple_key(c) for c in self.matrix]
+        self.assertEqual(len(keys), 360)
+        self.assertEqual(len(set(keys)), 360, "B2 正式矩阵存在 Token 内容重复样本")
+        # 窗口诊断样本（前 10 任务 × 两类语义 × P=512/Δ=256）也必须唯一
+        window = [
+            c
+            for c in self.matrix
+            if int(c["task_id"][1:]) < 10 and c["delta"] == 256 and c["d"] == 512
+        ]
+        self.assertEqual(len(window), 20)
+        self.assertEqual(len({Bc.token_quadruple_key(c) for c in window}), 20)
+        # 相同实验条件下不同任务具有不同输入（不只 case_id 不同）
+        by_slice = {}
+        for c in self.matrix:
+            by_slice.setdefault((c["kind"], c["delta"], c["position"]), []).append(c)
+        self.assertEqual(len(by_slice), 18)
+        for key, group in by_slice.items():
+            self.assertEqual(len(group), 20)
+            self.assertEqual(len({Bc.token_quadruple_key(c) for c in group}), 20, f"{key} 有重复输入")
+        # 冒烟 20 例互不相同
+        smoke = Bc.smoke_cases(self.matrix)
+        self.assertEqual(len({Bc.token_quadruple_key(c) for c in smoke}), 20)
+
+    def test_distance_token_uniqueness(self):
+        keys = [Bc.token_quadruple_key(c) for c in self.distance]
+        self.assertEqual(len(keys), 100)
+        self.assertEqual(len(set(keys)), 100, "B3 距离扫描存在 Token 内容重复样本")
+        # 每种语义、每档距离各 10 个不同任务，且 10 个输入互不相同
+        groups = {}
+        for c in self.distance:
+            groups.setdefault((c["kind"], c["d"]), []).append(c)
+        self.assertEqual(len(groups), 2 * 5)
+        for key, items in groups.items():
+            self.assertEqual(len(items), 10, f"{key} 样本数不是 10")
+            self.assertEqual(len({c["task_id"] for c in items}), 10, f"{key} 任务重复")
+            self.assertEqual(len({Bc.token_quadruple_key(c) for c in items}), 10, f"{key} 输入重复")
+
+    def test_same_seed_identical_tokens_and_sha(self):
+        import hashlib
+        import json as _json
+
+        def digest(cases):
+            payload = _json.dumps(
+                [Bc.token_quadruple_key(c) for c in cases], separators=(",", ":")
+            )
+            return hashlib.sha256(payload.encode()).hexdigest()
+
+        m2 = Bc.matrix_cases(self.tok, seed=42)
+        d2 = Bc.distance_cases(self.tok, seed=42, per_kind=10, distances=(0, 64, 256, 1024, 4096))
+        self.assertEqual(digest(self.matrix), digest(m2))
+        self.assertEqual(digest(self.distance), digest(d2))
+
 
 class TestMeasureLogic(unittest.TestCase):
     @classmethod
