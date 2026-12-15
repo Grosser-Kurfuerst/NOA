@@ -3306,7 +3306,7 @@ def _write_c_report(
         "",
         "### H2 · RETRACT 负交互、D→C 变化与旧值残留",
         "",
-        "| 子集 | n_cases | 交互负/正/零 | 负交互超τKL/正交互超τKL | D→C KL 改善/恶化/未超参考 | 对转错/错转对（全体） | 对转错/错转对（A正确） | 旧值命中分母 | 旧值率 A/B/C/D | 额外残留 pp B/C/D | D→C 旧值 hit→miss / miss→hit |",
+        "| 子集 | n_cases | 交互负/正/零 | 负交互超τKL/正交互超τKL | D→C KL 改善/恶化/未超参考 | 对转错/错转对/不变对/不变错（全体） | 对转错/错转对/不变对/不变错（A正确） | 旧值命中分母 | 旧值率 A/B/C/D | 额外残留 pp B/C/D | D→C 旧值 hit→miss / miss→hit |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for key, sub in (
@@ -3327,8 +3327,10 @@ def _write_c_report(
             f"{inter.get('raw_negative', S.NA)}/{inter.get('raw_positive', S.NA)}/{inter.get('raw_zero', S.NA)} | "
             f"{inter.get('negative_over_tau', S.NA)}/{inter.get('positive_over_tau', S.NA)} | "
             f"{kl.get('improved', S.NA)}/{kl.get('worsened', S.NA)}/{kl.get('not_exceeded', S.NA)} | "
-            f"{fa.get('right_to_wrong', S.NA)}/{fa.get('wrong_to_right', S.NA)} | "
-            f"{faok.get('right_to_wrong', S.NA)}/{faok.get('wrong_to_right', S.NA)} | "
+            f"{fa.get('right_to_wrong', S.NA)}/{fa.get('wrong_to_right', S.NA)}/"
+            f"{fa.get('unchanged_correct', S.NA)}/{fa.get('unchanged_wrong', S.NA)} | "
+            f"{faok.get('right_to_wrong', S.NA)}/{faok.get('wrong_to_right', S.NA)}/"
+            f"{faok.get('unchanged_correct', S.NA)}/{faok.get('unchanged_wrong', S.NA)} | "
             f"{stale.get('denominator', 0)} | "
             f"{'/'.join(fmt(rates.get(g, S.NA)) for g in ('A','B','C','D'))} | "
             f"{'/'.join(fmt(extra.get(g, {}).get('diff_percentage_points', S.NA)) for g in ('B','C','D'))} | "

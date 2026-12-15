@@ -28,6 +28,7 @@ NA = "NA"
 EXPLANATORY_LITERAL_RE = re.compile(
     r"^(?:(?:the|my|final)\s+)?(?:answer|value|result)\s*(?:is|was|should\s+be|[:：=])"
     r"|^(?:answer|value|result)\s*[:：=]"
+    r"|^it\s+is\b"
     r"|^(?:答案|结果)\s*(?:是|为|[:：])",
     re.IGNORECASE,
 )
