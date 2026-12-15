@@ -33,6 +33,7 @@ WINDOW_WS = (64, 256)
 WINDOW_TASKS = 10
 WINDOW_P_LEN = 512
 WINDOW_DELTA = 256
+WINDOW_PROBES_TOTAL = 40  # 20 例 × 2 档窗口（每档一次独立探测）
 DEFAULT_AVAILABLE_HOURS = 40.0
 DEFAULT_RESERVED_HOURS = {"smoke_b1": 2.0, "real_trajectories_c": 12.0}
 
@@ -1076,6 +1077,73 @@ def measure_state_stats_seconds(
     return float(statistics.median(times))
 
 
+@torch.inference_mode()
+def measure_window_probe_seconds(
+    model,
+    case: Dict[str, Any],
+    rope: R.RopeSpec,
+    info: Dict[str, Any],
+    ws: Sequence[int] = WINDOW_WS,
+    repeats: int = 3,
+) -> List[Dict[str, float]]:
+    """测量窗口探测的“KV 切片替换 + 恢复 + 问题续写”耗时（不含历史预填充）。"""
+    P, X, S, Q = case["prefix_ids"], case["removed_ids"], case["suffix_ids"], case["query_ids"]
+    p_len, delta, d = int(P.numel()), int(X.numel()), int(S.numel())
+    live_old = R.prefill(model, torch.cat([P, X, S]))
+    old = R.snapshot(live_old)
+    del live_old
+    live_exact = R.prefill(model, torch.cat([P, S]))
+    exact = R.snapshot(live_exact)
+    del live_exact
+    drop, _ = Bedit.drop_kv_with_stats(old, p_len, p_len + delta, rope=rope, expected_layers=info["attention_layers"])
+
+    def run_once(w: int) -> Dict[str, float]:
+        start, end = p_len, p_len + int(w)
+        timer = U.SegmentTimer()
+        with timer.time("replace"):
+            mod_kv = {
+                i: {"keys": e["keys"].clone(), "values": e["values"].clone()}
+                for i, e in drop.kv.items()
+            }
+            for i, e in mod_kv.items():
+                e["keys"][..., start:end, :] = exact.kv[i]["keys"][..., start:end, :]
+                e["values"][..., start:end, :] = exact.kv[i]["values"][..., start:end, :]
+        mod_snap = CacheSnapshot(kv=mod_kv, rec={})
+        with timer.time("restore"):
+            live = R.restore(model, mod_snap, old)
+        with timer.time("probe"):
+            R.probe(model, live, Q, "tokenwise")
+        del live, mod_kv, mod_snap
+        replace_s = timer.segments["replace"][-1]
+        restore_s = timer.segments["restore"][-1]
+        probe_s = timer.segments["probe"][-1]
+        return {
+            "w": int(w),
+            "replace_s": replace_s,
+            "restore_s": restore_s,
+            "probe_s": probe_s,
+            "total_s": replace_s + restore_s + probe_s,
+        }
+
+    rows: List[Dict[str, float]] = []
+    for w in ws:
+        if int(w) > d:
+            raise ValueError(f"窗口 {w} 超过后缀长度 {d}")
+        run_once(int(w))  # 预热一次
+        samples = [run_once(int(w)) for _ in range(repeats)]
+        rows.append(
+            {
+                "w": int(w),
+                "replace_s": statistics.median(s["replace_s"] for s in samples),
+                "restore_s": statistics.median(s["restore_s"] for s in samples),
+                "probe_s": statistics.median(s["probe_s"] for s in samples),
+                "total_s": statistics.median(s["total_s"] for s in samples),
+                "repeats": repeats,
+            }
+        )
+    return rows
+
+
 # --------------------------------------------------------------------------- 噪声标定
 CHUNK_CONTROL_CASES = 8
 HEAD_NOISE_COLUMNS = ["case_id", "source", "layer", "head", "num", "den", "rel"]
@@ -1348,8 +1416,9 @@ def update_budget_from_smoke(
     state_stats_s: float,
     available_hours: float = DEFAULT_AVAILABLE_HOURS,
     reserved_hours: Optional[Dict[str, float]] = None,
+    window_probe_seconds: float = 0.0,
 ) -> Dict[str, Any]:
-    """用 B1 实测单例耗时与长度分布重新估算正式矩阵和距离扫描机时。"""
+    """用 B1 实测单例耗时与长度分布重新估算正式矩阵（含窗口诊断探测）和距离扫描机时。"""
     reserved = dict(reserved_hours or DEFAULT_RESERVED_HOURS)
     stratum: Dict[Tuple[int, int], List[float]] = {}
     for row in smoke_times:
@@ -1359,7 +1428,10 @@ def update_budget_from_smoke(
     if len(strata_median) < 9:
         raise PreflightError(f"冒烟分层不足 9 个（Δ×P 长），实际 {len(strata_median)}")
     # 每个 (Δ, P 长) 分层在正式矩阵中有 20 任务 × 2 语义 = 40 例
-    matrix_seconds = 40.0 * sum(strata_median.values())
+    matrix_inference_seconds = 40.0 * sum(strata_median.values())
+    # B2 额外 40 次窗口诊断探测（恢复 + 状态替换 + 问题续写，不含历史预填充）
+    window_diagnostic_seconds = float(WINDOW_PROBES_TOTAL) * float(window_probe_seconds)
+    matrix_seconds = matrix_inference_seconds + window_diagnostic_seconds
 
     bucket = _timing_bucket(a_timing_rows)
     q_scale = question_len_b / max(question_len_a, 1)
@@ -1383,9 +1455,17 @@ def update_budget_from_smoke(
     reserved_total = float(sum(reserved.values()))
     remaining = available_hours - reserved_total
     return {
-        "method": "B1 实测分层单例耗时（矩阵）+ A 计时分档按问题长度缩放（距离）+ 逐头统计实测开销",
+        "method": "B1 实测分层单例耗时（矩阵推理）+ 实测窗口探测耗时×40 + A 计时分档按问题长度缩放（距离）+ 逐头统计实测开销",
         "strata_measured_seconds": {f"dx{d}-p{p}": v for (d, p), v in sorted(strata_median.items())},
-        "matrix": {"cases": 360, "seconds": matrix_seconds, "hours": matrix_hours},
+        "matrix": {
+            "cases": 360,
+            "inference_seconds": matrix_inference_seconds,
+            "window_diagnostic_probes": WINDOW_PROBES_TOTAL,
+            "window_probe_seconds": float(window_probe_seconds),
+            "window_diagnostic_seconds": window_diagnostic_seconds,
+            "seconds": matrix_seconds,
+            "hours": matrix_hours,
+        },
         "distance": {
             "cases": 100,
             "inference_seconds": distance_inference_seconds,
@@ -1483,6 +1563,166 @@ def _summarize_paired(paired_rows: Sequence[Dict[str, Any]]) -> Tuple[List[str],
         )
         rows.append(row)
     return columns, rows
+
+
+CURVE_COLUMNS = [
+    "kind",
+    "distance",
+    "n_cases",
+    "n_tasks",
+    "kl_B_median",
+    "kl_C_median",
+    "kl_D_median",
+    "gdn_rel_median",
+    "gdn_rel_mean",
+    "conv_rel_median",
+]
+HEATMAP_COLUMNS = [
+    "kind",
+    "distance",
+    "layer",
+    "head",
+    "n_tasks",
+    "median_num",
+    "median_den",
+    "median_rel",
+    "mean_rel",
+]
+RANKS_COLUMNS = [
+    "kind",
+    "distance",
+    "task_id",
+    "case_id",
+    "layer",
+    "head",
+    "rank",
+    "rel",
+    "den",
+]
+CONV_SUMMARY_COLUMNS = [
+    "kind",
+    "distance",
+    "layer",
+    "n_tasks",
+    "median_num",
+    "median_den",
+    "median_rel",
+    "mean_rel",
+]
+
+
+def _summarize_distance_states(
+    state_rows: Sequence[Dict[str, Any]],
+    paired_rows: Sequence[Dict[str, Any]],
+    distances: Sequence[int],
+) -> Dict[str, Tuple[List[str], List[Dict[str, Any]]]]:
+    """B3 汇总：按语义与距离输出曲线表、层头热力图、各任务排名与 Conv 分层统计。"""
+    kind_order = {k: i for i, k in enumerate(Bcases.MATRIX_KINDS)}
+    dist_order = {int(d): i for i, d in enumerate(distances)}
+    gdn = [r for r in state_rows if r.get("channel") == "gdn"]
+    conv = [r for r in state_rows if r.get("channel") == "conv"]
+
+    buckets: Dict[Tuple[str, int, int, int], List[Dict[str, Any]]] = {}
+    for r in gdn:
+        buckets.setdefault((r["kind"], int(r["distance"]), int(r["layer"]), int(r["head"])), []).append(r)
+    heatmap: List[Dict[str, Any]] = []
+    for kind, dist, layer, head in sorted(
+        buckets, key=lambda k: (kind_order.get(k[0], 99), dist_order.get(k[1], 99), k[2], k[3])
+    ):
+        items = buckets[(kind, dist, layer, head)]
+        rels = [float(x["rel"]) for x in items]
+        heatmap.append(
+            {
+                "kind": kind,
+                "distance": dist,
+                "layer": layer,
+                "head": head,
+                "n_tasks": len({x["task_id"] for x in items}),
+                "median_num": statistics.median(float(x["num"]) for x in items),
+                "median_den": statistics.median(float(x["den"]) for x in items),
+                "median_rel": statistics.median(rels),
+                "mean_rel": statistics.fmean(rels),
+            }
+        )
+
+    per_case: Dict[Tuple[str, int, str, str], List[Dict[str, Any]]] = {}
+    for r in gdn:
+        per_case.setdefault((r["kind"], int(r["distance"]), r["task_id"], r["case_id"]), []).append(r)
+    ranks: List[Dict[str, Any]] = []
+    for key in sorted(
+        per_case, key=lambda k: (kind_order.get(k[0], 99), dist_order.get(k[1], 99), k[2], k[3])
+    ):
+        kind, dist, task_id, case_id = key
+        items = sorted(
+            per_case[key], key=lambda x: (-float(x["rel"]), int(x["layer"]), int(x["head"]))
+        )
+        for rank, r in enumerate(items, start=1):
+            ranks.append(
+                {
+                    "kind": kind,
+                    "distance": dist,
+                    "task_id": task_id,
+                    "case_id": case_id,
+                    "layer": int(r["layer"]),
+                    "head": int(r["head"]),
+                    "rank": rank,
+                    "rel": float(r["rel"]),
+                    "den": float(r["den"]),
+                }
+            )
+
+    cbuckets: Dict[Tuple[str, int, int], List[Dict[str, Any]]] = {}
+    for r in conv:
+        cbuckets.setdefault((r["kind"], int(r["distance"]), int(r["layer"])), []).append(r)
+    conv_summary: List[Dict[str, Any]] = []
+    for kind, dist, layer in sorted(
+        cbuckets, key=lambda k: (kind_order.get(k[0], 99), dist_order.get(k[1], 99), k[2])
+    ):
+        items = cbuckets[(kind, dist, layer)]
+        rels = [float(x["rel"]) for x in items]
+        conv_summary.append(
+            {
+                "kind": kind,
+                "distance": dist,
+                "layer": layer,
+                "n_tasks": len({x["task_id"] for x in items}),
+                "median_num": statistics.median(float(x["num"]) for x in items),
+                "median_den": statistics.median(float(x["den"]) for x in items),
+                "median_rel": statistics.median(rels),
+                "mean_rel": statistics.fmean(rels),
+            }
+        )
+
+    curve: List[Dict[str, Any]] = []
+    for kind in Bcases.MATRIX_KINDS:
+        for dist in sorted(int(d) for d in distances):
+            g_items = [r for r in gdn if r["kind"] == kind and int(r["distance"]) == dist]
+            c_items = [r for r in conv if r["kind"] == kind and int(r["distance"]) == dist]
+            p_items = [r for r in paired_rows if r["kind"] == kind and int(r["d"]) == dist]
+            if not p_items and not g_items:
+                continue
+            g_rels = [float(r["rel"]) for r in g_items]
+            c_rels = [float(r["rel"]) for r in c_items]
+            curve.append(
+                {
+                    "kind": kind,
+                    "distance": dist,
+                    "n_cases": len({r["case_id"] for r in p_items}),
+                    "n_tasks": len({r["task_id"] for r in p_items}),
+                    "kl_B_median": statistics.median(float(r["kl_B"]) for r in p_items) if p_items else "",
+                    "kl_C_median": statistics.median(float(r["kl_C"]) for r in p_items) if p_items else "",
+                    "kl_D_median": statistics.median(float(r["kl_D"]) for r in p_items) if p_items else "",
+                    "gdn_rel_median": statistics.median(g_rels) if g_rels else "",
+                    "gdn_rel_mean": statistics.fmean(g_rels) if g_rels else "",
+                    "conv_rel_median": statistics.median(c_rels) if c_rels else "",
+                }
+            )
+    return {
+        "curve": (CURVE_COLUMNS, curve),
+        "heatmap": (HEATMAP_COLUMNS, heatmap),
+        "ranks": (RANKS_COLUMNS, ranks),
+        "conv_summary": (CONV_SUMMARY_COLUMNS, conv_summary),
+    }
 
 
 # --------------------------------------------------------------------------- 批量写出
@@ -1686,6 +1926,15 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
     chunk_obs = check_same_text_chunking(model, all_cases, distance_seed_cases, rope, info)
     order_swap = check_order_swap(model, smoke, outcomes, rope, info)
     state_stats_s = measure_state_stats_seconds(model, smoke, rope, info)
+    window_case_json = next(
+        c
+        for c in smoke
+        if c["kind"] == "EVICT" and c["delta"] == WINDOW_DELTA and c["position"] == "mid"
+    )
+    window_probe_rows = measure_window_probe_seconds(
+        model, Bcases.from_json_row(window_case_json), rope, info
+    )
+    window_probe_s = float(statistics.median(r["total_s"] for r in window_probe_rows))
 
     chunk_summary = [{k: v for k, v in row.items() if k != "state_rows"} for row in chunk_obs]
     chunk_head_rows = [
@@ -1775,6 +2024,7 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
         question_len_b=question_len_b,
         question_len_a=pre["question_len_a"],
         state_stats_s=state_stats_s,
+        window_probe_seconds=window_probe_s,
     )
 
     selfcheck = {
@@ -1846,6 +2096,9 @@ def run_smoke(run_dir: str, research_root: str, seed: int = 42) -> int:
             "smoke_wall_seconds_per_case": smoke_seconds / max(len(smoke), 1),
             "question_len": question_len_b,
             "state_stats_seconds_per_case": state_stats_s,
+            "window_probe_case_id": window_case_json["case_id"],
+            "window_probe_seconds": window_probe_s,
+            "window_probe": window_probe_rows,
             "smoke_case_times": smoke_times,
         },
         "failures": list(noise_errors),
@@ -1960,7 +2213,18 @@ def run_distance(
     run = Path(run_dir).resolve()
     root = Path(research_root).resolve()
     dist_dir = run / "b" / "distance"
-    names = ["cases.jsonl", "groups.jsonl", "paired.csv", "summary.csv", "states.csv", "status.json"]
+    names = [
+        "cases.jsonl",
+        "groups.jsonl",
+        "paired.csv",
+        "summary.csv",
+        "states.csv",
+        "curve.csv",
+        "states-heatmap.csv",
+        "states-ranks.csv",
+        "conv-summary.csv",
+        "status.json",
+    ]
     _refuse_existing(dist_dir, names)
     pre = preflight_a(run, root)
     noise = validate_b1(run, root, pre)
@@ -2045,6 +2309,17 @@ def run_distance(
     U.write_csv(dist_dir / "summary.csv", sum_rows, sum_cols)
     hashes["summary_sha256"] = U.sha256_file(dist_dir / "summary.csv")
     U.write_csv(dist_dir / "states.csv", state_rows, STATE_COLUMNS)
+    tables = _summarize_distance_states(state_rows, paired_rows, distances)
+    for key, fname in (
+        ("curve", "curve.csv"),
+        ("heatmap", "states-heatmap.csv"),
+        ("ranks", "states-ranks.csv"),
+        ("conv_summary", "conv-summary.csv"),
+    ):
+        cols, rows = tables[key]
+        U.write_csv(dist_dir / fname, rows, cols)
+        hashes[f"{key}_sha256"] = U.sha256_file(dist_dir / fname)
+    hashes["states_sha256"] = U.sha256_file(dist_dir / "states.csv")
 
     status = {
         "status": "pass",
@@ -2207,6 +2482,7 @@ def _write_b_report_distance(
         f"- 计数: cases={status['counts']['actual_cases']}，group_records={status['counts']['actual_group_records']}，"
         f"state_records={status['counts']['actual_state_records']}；状态: **{status['status']}**",
         f"- 冻结噪声 τKL={_fmt(noise['tau_kl'])}；d=0 跨长度超噪任务数: {len(status['cross_length_d0_affected'])}",
+        "- 汇总表: curve.csv（语义×距离曲线）、states-heatmap.csv（层×头热力图）、states-ranks.csv（各任务排名）、conv-summary.csv（Conv 分层）",
         "",
         "| 距离 | 语义 | B KL 中位 | C KL 中位 | D KL 中位 | GDN rel 中位 |",
         "| --- | --- | --- | --- | --- | --- |",

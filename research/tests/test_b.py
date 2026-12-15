@@ -506,10 +506,19 @@ class TestMeasureLogic(unittest.TestCase):
                 }
             )
         budget = Bm.update_budget_from_smoke(
-            smoke_times, timing_rows, question_len_b=30, question_len_a=30, state_stats_s=0.01
+            smoke_times,
+            timing_rows,
+            question_len_b=30,
+            question_len_a=30,
+            state_stats_s=0.01,
+            window_probe_seconds=0.5,
         )
-        self.assertAlmostEqual(budget["matrix"]["seconds"], 360.0, places=6)
-        self.assertAlmostEqual(budget["matrix"]["hours"], 0.1, places=6)
+        # 矩阵 360 例推理 360s + 40 次窗口探测 × 0.5s = 380s
+        self.assertAlmostEqual(budget["matrix"]["inference_seconds"], 360.0, places=6)
+        self.assertEqual(budget["matrix"]["window_diagnostic_probes"], 40)
+        self.assertAlmostEqual(budget["matrix"]["window_diagnostic_seconds"], 20.0, places=6)
+        self.assertAlmostEqual(budget["matrix"]["seconds"], 380.0, places=6)
+        self.assertAlmostEqual(budget["matrix"]["hours"], 380.0 / 3600.0, places=9)
         per_case = 2 * (0.1 + 0.01) + 4 * (0.005 + 0.1)
         self.assertAlmostEqual(
             budget["distance"]["inference_seconds"], 100 * per_case, places=6
@@ -1576,6 +1585,135 @@ class TestHeadNoiseObservations(unittest.TestCase):
             self.assertGreater(r["den"], 0.0)
         out2 = Bm.execute_case(self.tiny, case, self.rope, self.info)
         self.assertIsNone(out2["no_edit_head_stats"])
+
+
+class TestBudgetAndDistanceSummary(unittest.TestCase):
+    """四.1 窗口预算与四.4 B3 汇总表逻辑。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tiny = fixtures.tiny_model()
+        cls.info = R.describe(cls.tiny, None, None)
+        cls.rope = R.rope_spec(cls.tiny)
+
+    def test_measure_window_probe_seconds(self):
+        P = fixtures.tiny_ids(6, 41)
+        X = fixtures.tiny_ids(4, 42)
+        S = fixtures.tiny_ids(6, 43)
+        Q = fixtures.tiny_ids(2, 44)
+        case = {
+            "task_id": "t00",
+            "case_id": "tiny-win",
+            "split": "explore",
+            "kind": "EVICT",
+            "prefix_ids": P,
+            "removed_ids": X,
+            "suffix_ids": S,
+            "query_ids": Q,
+            "gold": "1",
+            "stale": None,
+            "source": {"template": "test", "seed": 42, "evidence": "suffix", "design": "matrix"},
+            "delta": 4,
+            "d": 6,
+            "position": "front",
+        }
+        rows = Bm.measure_window_probe_seconds(self.tiny, case, self.rope, self.info, ws=(2, 4), repeats=1)
+        self.assertEqual([r["w"] for r in rows], [2, 4])
+        for r in rows:
+            for key in ("replace_s", "restore_s", "probe_s", "total_s"):
+                self.assertTrue(Bm._finite(r[key]), key)
+            self.assertGreater(r["total_s"], 0.0)
+            self.assertGreaterEqual(r["probe_s"], 0.0)
+        with self.assertRaises(ValueError):
+            Bm.measure_window_probe_seconds(self.tiny, case, self.rope, self.info, ws=(7,), repeats=1)
+
+    def test_summarize_distance_states(self):
+        rel_map = {(0, 0): 0.5, (0, 1): 0.5, (1, 0): 0.2, (1, 1): 0.0}
+        state_rows, paired_rows = [], []
+        for kind in ("EVICT", "RETRACT"):
+            for dist in (0, 64):
+                cid = f"c-{kind}-d{dist}"
+                paired_rows.append(
+                    {
+                        "task_id": "t00",
+                        "case_id": cid,
+                        "kind": kind,
+                        "d": dist,
+                        "kl_B": 0.2,
+                        "kl_C": 0.1,
+                        "kl_D": 0.5 if kind == "EVICT" else 0.3,
+                    }
+                )
+                for (layer, head), rel in rel_map.items():
+                    state_rows.append(
+                        {
+                            "case_id": cid,
+                            "task_id": "t00",
+                            "kind": kind,
+                            "distance": dist,
+                            "channel": "gdn",
+                            "layer": layer,
+                            "head": head,
+                            "num": rel,
+                            "den": 1.0,
+                            "rel": rel,
+                        }
+                    )
+                for layer in (0, 1):
+                    state_rows.append(
+                        {
+                            "case_id": cid,
+                            "task_id": "t00",
+                            "kind": kind,
+                            "distance": dist,
+                            "channel": "conv",
+                            "layer": layer,
+                            "head": -1,
+                            "num": 0.1 * (layer + 1),
+                            "den": 1.0,
+                            "rel": 0.1 * (layer + 1),
+                        }
+                    )
+        tables = Bm._summarize_distance_states(state_rows, paired_rows, (0, 64))
+        self.assertEqual(set(tables), {"curve", "heatmap", "ranks", "conv_summary"})
+        curve_cols, curve = tables["curve"]
+        self.assertEqual(curve_cols, Bm.CURVE_COLUMNS)
+        self.assertEqual(len(curve), 4)
+        ev0 = [r for r in curve if r["kind"] == "EVICT" and r["distance"] == 0][0]
+        self.assertEqual(ev0["n_cases"], 1)
+        self.assertEqual(ev0["n_tasks"], 1)
+        self.assertAlmostEqual(ev0["kl_D_median"], 0.5, places=9)
+        self.assertAlmostEqual(ev0["gdn_rel_median"], 0.35, places=9)
+        self.assertAlmostEqual(ev0["conv_rel_median"], 0.15, places=9)
+
+        heat_cols, heat = tables["heatmap"]
+        self.assertEqual(heat_cols, Bm.HEATMAP_COLUMNS)
+        self.assertEqual(len(heat), 2 * 2 * 2 * 2)
+        cell = [r for r in heat if r["kind"] == "EVICT" and r["distance"] == 0 and r["layer"] == 0 and r["head"] == 0][0]
+        self.assertAlmostEqual(cell["median_rel"], 0.5, places=9)
+        self.assertEqual(cell["n_tasks"], 1)
+
+        rank_cols, ranks = tables["ranks"]
+        self.assertEqual(rank_cols, Bm.RANKS_COLUMNS)
+        ev0_ranks = [r for r in ranks if r["kind"] == "EVICT" and r["distance"] == 0]
+        self.assertEqual(len(ev0_ranks), 4)
+        # rel 降序、层号升序、头号升序：0.5 平局先 (0,0) 再 (0,1)
+        ordered = [(r["layer"], r["head"]) for r in sorted(ev0_ranks, key=lambda r: r["rank"])]
+        self.assertEqual(ordered, [(0, 0), (0, 1), (1, 0), (1, 1)])
+
+        conv_cols, conv = tables["conv_summary"]
+        self.assertEqual(conv_cols, Bm.CONV_SUMMARY_COLUMNS)
+        self.assertEqual(len(conv), 2 * 2 * 2)
+        c0 = [r for r in conv if r["kind"] == "RETRACT" and r["distance"] == 64 and r["layer"] == 1][0]
+        self.assertAlmostEqual(c0["median_rel"], 0.2, places=9)
+        self.assertEqual(c0["n_tasks"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, (cols, rows) in tables.items():
+                path = Path(tmp) / f"{name}.csv"
+                U.write_csv(path, rows, cols)
+                parsed = Bm._read_csv_dicts(path)
+                self.assertEqual(len(parsed), len(rows))
 
 
 if __name__ == "__main__":
