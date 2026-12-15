@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import statistics
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -33,6 +34,9 @@ TIMING_LENGTHS = (256, 1024, 1088, 1280, 2048, 4096, 4864)
 TIMING_REPEATS = 3
 UPSTREAM_TASKS = ("kv_retrieve", "list_index", "language")
 UPSTREAM_N = 3
+UPSTREAM_MODES = ("full", "kv_only", "rec_only")
+UPSTREAM_SWAP_CONDITIONS = ("AA_control", "BB_control", "KV_A__REC_B", "KV_B__REC_A")
+UPSTREAM_EXAMPLE_IDS = frozenset(str(i) for i in range(UPSTREAM_N))
 # 机时预算假设（写入 status.json，供独立复核）
 BUDGET_ASSUMPTIONS = {
     "available_hours": 40.0,
@@ -57,8 +61,12 @@ def _hashes_for(checks: Dict[str, Any]) -> Dict[str, str]:
     return {"checks_sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest()}
 
 
+def existing_conflicts(a_dir: Path) -> List[str]:
+    return [name for name in OUTPUT_FILES if (a_dir / name).exists()]
+
+
 def _refuse_existing(a_dir: Path) -> None:
-    existing = [name for name in OUTPUT_FILES if (a_dir / name).exists()]
+    existing = existing_conflicts(a_dir)
     if existing:
         raise CheckFailure(f"输出目录已有同名结果，拒绝混写：{existing}（请另建运行目录）")
 
@@ -68,15 +76,47 @@ def _read_csv_rows(path: Path) -> List[Dict[str, str]]:
         return list(csv.DictReader(f))
 
 
+def _check_upstream_combinations(
+    rows: Sequence[Dict[str, str]],
+    key_fields: Tuple[str, str],
+    expected_second: Sequence[str],
+    expected_count: int,
+    label: str,
+) -> None:
+    """核对完整组合：样本 ID × 模式/条件，缺失或重复均拒绝。"""
+    first, second = key_fields
+    combos = [(str(row.get(first)), str(row.get(second))) for row in rows]
+    if len(combos) != len(set(combos)):
+        raise CheckFailure(f"{label} 存在重复组合（要求唯一）")
+    if len(rows) != expected_count:
+        raise CheckFailure(f"{label} 记录数 {len(rows)} != 期望 {expected_count}")
+    if {a for a, _ in combos} != set(UPSTREAM_EXAMPLE_IDS):
+        raise CheckFailure(f"{label} 样本 ID 集合不符：{sorted({a for a, _ in combos})}")
+    if {b for _, b in combos} != set(expected_second):
+        raise CheckFailure(f"{label} 组合键集合不符：{sorted({b for _, b in combos})}")
+    expected_pairs = {(a, b) for a in UPSTREAM_EXAMPLE_IDS for b in expected_second}
+    if set(combos) != expected_pairs:
+        missing = sorted(expected_pairs - set(combos))
+        raise CheckFailure(f"{label} 缺少组合：{missing}")
+
+
 def read_upstream_outputs(a_dir: Path, cfg_name: str) -> Dict[str, Any]:
-    """核对上游 verify / battery / stateswap 产物并汇总样本数与聚合结果。"""
+    """核对上游 verify / battery / stateswap 产物（完整组合与样本数）。"""
     base = a_dir / cfg_name
     verify_path = base / "verify.csv"
     if not verify_path.exists():
         raise CheckFailure(f"缺少上游 verify 输出：{verify_path}")
     verify_rows = _read_csv_rows(verify_path)
-    if len(verify_rows) != 2:
-        raise CheckFailure(f"verify.csv 应含两种 feed，实际 {len(verify_rows)} 行")
+    feeds = [str(row.get("feed")) for row in verify_rows]
+    if len(verify_rows) != len(R.FEEDS) or set(feeds) != set(R.FEEDS):
+        raise CheckFailure(f"verify.csv 必须恰好包含 feed {sorted(R.FEEDS)}，实际 {feeds}")
+    for row in verify_rows:
+        try:
+            float(row["max_abs_logit_delta"])
+        except (KeyError, TypeError, ValueError):
+            raise CheckFailure(f"verify.csv 行无法解析 max_abs_logit_delta：{row}")
+        if str(row.get("state_applied", "")).strip().lower() not in ("true", "false", "0", "1"):
+            raise CheckFailure(f"verify.csv 行无法解析 state_applied：{row}")
 
     tasks: Dict[str, Any] = {}
     for task in UPSTREAM_TASKS:
@@ -86,16 +126,19 @@ def read_upstream_outputs(a_dir: Path, cfg_name: str) -> Dict[str, Any]:
             raise CheckFailure(f"缺少上游 battery 输出：{task}")
         summary = _read_csv_rows(summary_path)
         aggregate = _read_csv_rows(aggregate_path)
-        n_examples = len({row["example_id"] for row in summary})
-        n_modes = len({row["mode"] for row in summary})
-        if n_examples != UPSTREAM_N or n_modes != 3:
-            raise CheckFailure(
-                f"battery[{task}] 样本结构不符：examples={n_examples} modes={n_modes}"
-            )
+        _check_upstream_combinations(
+            summary,
+            ("example_id", "mode"),
+            UPSTREAM_MODES,
+            UPSTREAM_N * len(UPSTREAM_MODES),
+            f"battery[{task}] summary.csv",
+        )
+        if len(aggregate) != len(UPSTREAM_MODES) or {row.get("mode") for row in aggregate} != set(UPSTREAM_MODES):
+            raise CheckFailure(f"battery[{task}] aggregate.csv 模式不完整：{aggregate}")
         tasks[task] = {
-            "examples": n_examples,
+            "examples": UPSTREAM_N,
             "records": len(summary),
-            "modes": n_modes,
+            "modes": len(UPSTREAM_MODES),
             "aggregate": aggregate,
         }
 
@@ -105,20 +148,25 @@ def read_upstream_outputs(a_dir: Path, cfg_name: str) -> Dict[str, Any]:
         raise CheckFailure("缺少上游 stateswap 输出")
     swap_summary = _read_csv_rows(swap_summary_path)
     swap_aggregate = _read_csv_rows(swap_aggregate_path)
-    swap_examples = len({row["example_id"] for row in swap_summary})
-    swap_conditions = len({row["condition"] for row in swap_summary})
-    if swap_examples != UPSTREAM_N or swap_conditions != 4:
-        raise CheckFailure(
-            f"stateswap 结构不符：examples={swap_examples} conditions={swap_conditions}"
-        )
+    _check_upstream_combinations(
+        swap_summary,
+        ("example_id", "condition"),
+        UPSTREAM_SWAP_CONDITIONS,
+        UPSTREAM_N * len(UPSTREAM_SWAP_CONDITIONS),
+        "stateswap summary.csv",
+    )
+    if len(swap_aggregate) != len(UPSTREAM_SWAP_CONDITIONS) or {
+        row.get("condition") for row in swap_aggregate
+    } != set(UPSTREAM_SWAP_CONDITIONS):
+        raise CheckFailure(f"stateswap aggregate.csv 条件不完整：{swap_aggregate}")
 
     return {
         "verify": verify_rows,
         "battery": tasks,
         "stateswap": {
-            "examples": swap_examples,
+            "examples": UPSTREAM_N,
             "records": len(swap_summary),
-            "conditions": swap_conditions,
+            "conditions": len(UPSTREAM_SWAP_CONDITIONS),
             "aggregate": swap_aggregate,
         },
     }
@@ -784,13 +832,21 @@ def _write_timing_csv(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
 def run_check(config_path: str, run_dir: str, seed: int = 42) -> int:
     run = Path(run_dir).resolve()
     a_dir = run / "a"
+    # 已有结果保护：直接拒绝，不创建、不修改任何文件
+    conflicts = existing_conflicts(a_dir)
+    if conflicts:
+        print(
+            f"CHECK REFUSED: 输出目录已有同名结果，拒绝覆盖已有实验：{a_dir} -> {conflicts}"
+            "（请另建运行目录）",
+            file=sys.stderr,
+        )
+        return 2
     a_dir.mkdir(parents=True, exist_ok=True)
     research_root = Path(__file__).resolve().parents[1]
     status: Dict[str, Any] = {"status": "invalid", "run_id": run.name, "seed": seed}
     checks: Dict[str, Any] = {"run_id": run.name, "seed": seed, "failures": []}
 
     try:
-        _refuse_existing(a_dir)
         cfg_path = Path(config_path)
         if not cfg_path.is_absolute():
             cfg_path = (Path.cwd() / cfg_path).resolve()

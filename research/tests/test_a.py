@@ -1,7 +1,10 @@
 """R0-A 单元 / 集成测试：运行时、状态操作、快照隔离与指标。"""
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 
@@ -218,6 +221,157 @@ class TestMetrics(unittest.TestCase):
         self.assertAlmostEqual(rel["rel"], 1.0, places=5)
         zero_den = U.relative_frobenius(x, torch.zeros(4))
         self.assertLess(zero_den["rel"], 1e9)
+
+
+class TestCheckSafety(unittest.TestCase):
+    """P1-1 已有结果保护与上游复现完整组合校验。"""
+
+    TASK_HEADER = "example_id,task,mode,correct_answer,correct,continuation"
+    TASK_AGG_HEADER = "mode,correct"
+    SWAP_HEADER = (
+        "example_id,condition,kv_source,rec_source,expected_language,"
+        "detected_language,value_follows_kv,language_follows_recurrent,continuation"
+    )
+    SWAP_AGG_HEADER = "condition,value_follows_kv,language_follows_recurrent"
+    MODES = ("full", "kv_only", "rec_only")
+    CONDITIONS = ("AA_control", "BB_control", "KV_A__REC_B", "KV_B__REC_A")
+
+    def _write_fixture(self, base: Path) -> None:
+        base.mkdir(parents=True, exist_ok=True)
+        (base / "verify.csv").write_text(
+            "feed,max_abs_logit_delta,state_applied\n"
+            "chunked,9.375,True\n"
+            "tokenwise,9.4062,True\n"
+        )
+        for task in ("kv_retrieve", "list_index", "language"):
+            d = base / task
+            d.mkdir(exist_ok=True)
+            rows = [self.TASK_HEADER]
+            agg = [self.TASK_AGG_HEADER]
+            for i in range(3):
+                for mode in self.MODES:
+                    rows.append(f"{i},{task},{mode},alpha,1,alpha")
+            for mode in self.MODES:
+                agg.append(f"{mode},1.0")
+            (d / "summary.csv").write_text("\n".join(rows) + "\n")
+            (d / "aggregate.csv").write_text("\n".join(agg) + "\n")
+        d = base / "stateswap"
+        d.mkdir(exist_ok=True)
+        rows = [self.SWAP_HEADER]
+        agg = [self.SWAP_AGG_HEADER]
+        for i in range(3):
+            for cond in self.CONDITIONS:
+                rows.append(f"{i},{cond},A,A,en,en,1,1,x")
+        for cond in self.CONDITIONS:
+            agg.append(f"{cond},1.0,1.0")
+        (d / "summary.csv").write_text("\n".join(rows) + "\n")
+        (d / "aggregate.csv").write_text("\n".join(agg) + "\n")
+
+    def test_upstream_combinations_complete_and_reject_defects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a_dir = Path(tmp)
+            base = a_dir / "qwen35-4b"
+            self._write_fixture(base)
+            res = Acheck.read_upstream_outputs(a_dir, "qwen35-4b")
+            self.assertEqual(res["battery"]["kv_retrieve"]["records"], 9)
+            self.assertEqual(res["stateswap"]["records"], 12)
+            self.assertEqual(len(res["verify"]), 2)
+
+            def rewrite_tasks(mutator):
+                for task in ("kv_retrieve", "list_index", "language"):
+                    p = base / task / "summary.csv"
+                    lines = p.read_text().strip().splitlines()
+                    mutator(p, lines)
+
+            # 删除一条 battery 记录 → 8 条应失败
+            def drop_last(p, lines):
+                if p.parent.name == "kv_retrieve":
+                    p.write_text("\n".join(lines[:-1]) + "\n")
+
+            rewrite_tasks(drop_last)
+            with self.assertRaises(Acheck.CheckFailure):
+                Acheck.read_upstream_outputs(a_dir, "qwen35-4b")
+            self._write_fixture(base)
+
+            # 重复组合（总行数仍为 9，但唯一组合仅 8）→ 失败
+            def dup_row(p, lines):
+                if p.parent.name == "kv_retrieve":
+                    p.write_text("\n".join(lines[:-1] + [lines[1]]) + "\n")
+
+            rewrite_tasks(dup_row)
+            with self.assertRaises(Acheck.CheckFailure):
+                Acheck.read_upstream_outputs(a_dir, "qwen35-4b")
+            self._write_fixture(base)
+
+            # aggregate 缺模式 → 失败
+            p = base / "list_index" / "aggregate.csv"
+            p.write_text("\n".join(p.read_text().strip().splitlines()[:-1]) + "\n")
+            with self.assertRaises(Acheck.CheckFailure):
+                Acheck.read_upstream_outputs(a_dir, "qwen35-4b")
+            self._write_fixture(base)
+
+            # verify 缺 feed → 失败
+            vp = base / "verify.csv"
+            vp.write_text("\n".join(vp.read_text().strip().splitlines()[:2]) + "\n")
+            with self.assertRaises(Acheck.CheckFailure):
+                Acheck.read_upstream_outputs(a_dir, "qwen35-4b")
+            self._write_fixture(base)
+
+            # verify feed 重复 → 失败
+            vp.write_text(
+                "feed,max_abs_logit_delta,state_applied\n"
+                "tokenwise,9.4062,True\n"
+                "tokenwise,9.4062,True\n"
+            )
+            with self.assertRaises(Acheck.CheckFailure):
+                Acheck.read_upstream_outputs(a_dir, "qwen35-4b")
+            self._write_fixture(base)
+
+            # stateswap 缺一条 → 失败
+            sp = base / "stateswap" / "summary.csv"
+            sp.write_text("\n".join(sp.read_text().strip().splitlines()[:-1]) + "\n")
+            with self.assertRaises(Acheck.CheckFailure):
+                Acheck.read_upstream_outputs(a_dir, "qwen35-4b")
+            self._write_fixture(base)
+
+            # stateswap 重复组合 → 失败
+            sp.write_text(
+                "\n".join(
+                    sp.read_text().strip().splitlines()[:-1]
+                    + [sp.read_text().strip().splitlines()[1]]
+                )
+                + "\n"
+            )
+            with self.assertRaises(Acheck.CheckFailure):
+                Acheck.read_upstream_outputs(a_dir, "qwen35-4b")
+
+    def test_run_check_refuses_existing_results_without_touching_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            a_dir = run / "a"
+            a_dir.mkdir()
+            for name, content in {
+                "checks.json": '{"pass": true}',
+                "status.json": '{"status": "pass"}',
+                "manifest.json": '{"run_id": "x"}',
+                "timing.csv": "a\n1\n",
+            }.items():
+                (a_dir / name).write_text(content)
+            before = {p.name: U.sha256_file(p) for p in sorted(a_dir.iterdir())}
+            rc = Acheck.run_check("configs/4b.yaml", str(run), seed=42)
+            self.assertNotEqual(rc, 0)
+            after = {p.name: U.sha256_file(p) for p in sorted(a_dir.iterdir())}
+            self.assertEqual(before, after)
+            self.assertEqual(json.loads((a_dir / "status.json").read_text())["status"], "pass")
+
+            # 仅存在其中一个输出文件也要拒绝，且不新建其他文件
+            run2 = Path(tmp) / "run2"
+            a2 = run2 / "a"
+            a2.mkdir(parents=True)
+            (a2 / "status.json").write_text('{"status": "pass"}')
+            rc2 = Acheck.run_check("configs/4b.yaml", str(run2), seed=42)
+            self.assertNotEqual(rc2, 0)
+            self.assertEqual([p.name for p in sorted(a2.iterdir())], ["status.json"])
 
 
 if __name__ == "__main__":
