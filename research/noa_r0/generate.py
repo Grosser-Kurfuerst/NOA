@@ -255,8 +255,13 @@ def generate_case(
     if kl["A"] != 0.0 or top1["A"] != 0:
         raise RuntimeError(f"{case_id}: A 组自参照 KL/Top-1 非零")
 
+    diag_corrections: List[Dict[str, Any]] = []
     diag = Diag.additive_diagnostics(
-        first_logits["A"], first_logits["B"], first_logits["C"], first_logits["D"]
+        first_logits["A"],
+        first_logits["B"],
+        first_logits["C"],
+        first_logits["D"],
+        corrections=diag_corrections,
     )
     extra = Diag.diagnostic_extra(kl, diag)
     # 记录的首个生成 Token 必须与首步 argmax 一致
@@ -286,6 +291,7 @@ def generate_case(
         "top1": top1,
         "preferred": preferred,
         "diagnostics": {k: float(extra[k]) for k in Diag.DIAGNOSTIC_COLUMNS},
+        "diagnostic_corrections": diag_corrections,
         "groups": group_obs,
         "restore_s": restore_s,
         "probe_s": probe_s,

@@ -5,6 +5,7 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -205,6 +206,64 @@ class TestAdditiveDiagnostics(unittest.TestCase):
                 float(rows[0]["kv_restore_delta"]), kl["D"] - kl["C"], places=12
             )
             self.assertEqual(len(rows[0]), len(columns))
+
+
+    def test_bf16_large_vocab_fp32_rounding_recheck_fp64(self):
+        # 独立验收复现用例：FP32 加性 KL 出现 -1.5268e-8，FP64 参考约 6.2339e-9
+        n = 248320
+        a = torch.full((n,), -60.0, dtype=torch.bfloat16)
+        a[0] = 0.0
+        a[1] = -14.0
+        b = a.clone()
+        b[1] = -14.125
+        corrections = []
+        diag = Diag.additive_diagnostics(a, b, a, a, corrections=corrections)
+        self.assertEqual(len(corrections), 2)
+        expected_fp64 = 6.23387982246289e-09
+        for rec in corrections:
+            self.assertEqual(rec["reason"], "fp32_negative_recomputed_fp64")
+            self.assertLess(rec["fp32"], 0.0)
+            self.assertAlmostEqual(rec["fp32"], -1.5268085462594172e-08, delta=1e-12)
+            self.assertAlmostEqual(rec["fp64"], expected_fp64, delta=1e-13)
+            self.assertEqual(rec["final"], rec["fp64"])
+            self.assertGreaterEqual(rec["final"], 0.0)
+        for key in ("kl_D_to_add", "kl_A_to_add"):
+            self.assertTrue(math.isfinite(diag[key]))
+            self.assertGreaterEqual(diag[key], 0.0)
+            self.assertAlmostEqual(diag[key], expected_fp64, delta=1e-13)
+        # 不传 corrections 时也不抛异常
+        diag2 = Diag.additive_diagnostics(a, b, a, a)
+        self.assertAlmostEqual(diag2["kl_D_to_add"], expected_fp64, delta=1e-13)
+
+    def test_abnormal_negative_still_fails(self):
+        a = torch.tensor([0.1, -0.2, 0.3])
+        b = torch.tensor([0.5, 0.1, -0.2])
+        c = torch.tensor([-0.1, 0.4, 0.2])
+        d = torch.tensor([0.2, -0.1, 0.0])
+        with patch.object(Diag.U, "kl_divergence", return_value=-1e-5), patch.object(
+            Diag, "_kl_fp64", return_value=-1e-3
+        ):
+            with self.assertRaises(RuntimeError):
+                Diag.additive_diagnostics(a, b, c, d)
+        with patch.object(Diag.U, "kl_divergence", return_value=float("nan")):
+            with self.assertRaises(RuntimeError):
+                Diag.additive_diagnostics(a, b, c, d)
+        with patch.object(Diag.U, "kl_divergence", return_value=-1e-5), patch.object(
+            Diag, "_kl_fp64", return_value=float("inf")
+        ):
+            with self.assertRaises(RuntimeError):
+                Diag.additive_diagnostics(a, b, c, d)
+
+    def test_positive_path_keeps_fp32_definition(self):
+        a = torch.tensor([0.1, -0.2, 0.3])
+        b = torch.tensor([0.5, 0.1, -0.2])
+        c = torch.tensor([-0.1, 0.4, 0.2])
+        d = torch.tensor([0.2, -0.1, 0.0])
+        with patch.object(Diag.U, "kl_divergence", side_effect=[0.25, 0.5]), patch.object(
+            Diag, "_kl_fp64", side_effect=AssertionError("FP64 不应在非负路径调用")
+        ):
+            diag = Diag.additive_diagnostics(a, b, c, d)
+        self.assertEqual(diag, {"kl_D_to_add": 0.25, "kl_A_to_add": 0.5})
 
 
 if __name__ == "__main__":

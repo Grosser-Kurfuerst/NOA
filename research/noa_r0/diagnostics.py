@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, List, Mapping, Optional
 
 import torch
 
@@ -31,6 +31,8 @@ from . import util as U
 
 GROUPS = ("A", "B", "C", "D")
 DIAGNOSTIC_COLUMNS = ("kl_D_to_add", "kl_A_to_add", "kv_restore_delta")
+# FP64 复核的负值容差：KL 在数学上非负，仅在 FP64 复核确认后允许把极小负舍入归零。
+KL_FP64_NEG_TOL = 1e-12
 
 
 def _validate_vector(logits: Any, name: str) -> torch.Tensor:
@@ -68,21 +70,64 @@ def additive_logits(
     return (vecs["B"] + vecs["C"]) - vecs["A"]
 
 
+def _kl_fp64(ref_logits: torch.Tensor, other_logits: torch.Tensor) -> float:
+    """FP64 参考 KL：直接对已构造的 FP32 logits 转 double 后按同一定义计算。"""
+    lp = torch.log_softmax(ref_logits.detach().to(torch.float64).reshape(-1), dim=-1)
+    lg = torch.log_softmax(other_logits.detach().to(torch.float64).reshape(-1), dim=-1)
+    return float(torch.sum(lp.exp() * (lp - lg)).item())
+
+
+def _checked_kl(
+    ref_logits: torch.Tensor,
+    other_logits: torch.Tensor,
+    name: str,
+    corrections: Optional[List[Dict[str, Any]]] = None,
+) -> float:
+    """先用既有 FP32 定义；若出现负值（贴近分布的 FP32 舍入），用 FP64 复核。"""
+    value = U.kl_divergence(ref_logits, other_logits)
+    if not math.isfinite(value):
+        raise RuntimeError(f"加性诊断 {name} 非有限值：{value}")
+    if value >= 0.0:
+        return float(value)
+    value64 = _kl_fp64(ref_logits, other_logits)
+    if not math.isfinite(value64):
+        raise RuntimeError(f"加性诊断 {name} 的 FP64 复核非有限值：{value64}")
+    if value64 < -KL_FP64_NEG_TOL:
+        raise RuntimeError(
+            f"加性诊断 {name} 出现明显负值：fp32={value}, fp64={value64}"
+        )
+    final = float(value64) if value64 >= 0.0 else 0.0
+    if corrections is not None:
+        corrections.append(
+            {
+                "name": name,
+                "fp32": float(value),
+                "fp64": float(value64),
+                "final": final,
+                "reason": "fp32_negative_recomputed_fp64",
+            }
+        )
+    return final
+
+
 def additive_diagnostics(
     z_A: torch.Tensor,
     z_B: torch.Tensor,
     z_C: torch.Tensor,
     z_D: torch.Tensor,
+    *,
+    corrections: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, float]:
-    """返回 {'kl_D_to_add', 'kl_A_to_add'}（KL 方向：第一参数为参照分布）。"""
+    """返回 {'kl_D_to_add', 'kl_A_to_add'}（KL 方向：第一参数为参照分布）。
+
+    z_add 仍用 FP32 构造；正常路径沿用既有 KL 定义。若 FP32 结果因舍入为负，
+    则用 FP64 对同一 z_add 复核并记录修正；明显负值或非有限值显式失败。
+    """
     z_add = additive_logits(z_A, z_B, z_C, z_D)
     out = {
-        "kl_D_to_add": U.kl_divergence(z_D, z_add),
-        "kl_A_to_add": U.kl_divergence(z_A, z_add),
+        "kl_D_to_add": _checked_kl(z_D, z_add, "kl_D_to_add", corrections),
+        "kl_A_to_add": _checked_kl(z_A, z_add, "kl_A_to_add", corrections),
     }
-    for key, value in out.items():
-        if not math.isfinite(value):
-            raise RuntimeError(f"加性诊断 {key} 非有限值：{value}")
     return out
 
 
@@ -108,6 +153,7 @@ def diagnostic_extra(kl: Mapping[str, float], diag: Mapping[str, float]) -> Dict
 __all__ = [
     "DIAGNOSTIC_COLUMNS",
     "GROUPS",
+    "KL_FP64_NEG_TOL",
     "additive_diagnostics",
     "additive_logits",
     "diagnostic_extra",

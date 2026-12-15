@@ -25,6 +25,12 @@ GROUPS = ("A", "B", "C", "D")
 STOP_REASONS = ("eos", "max_new_tokens")
 INT_PATTERN = re.compile(r"^[+-]?[0-9]+$")
 NA = "NA"
+EXPLANATORY_LITERAL_RE = re.compile(
+    r"^(?:(?:the|my|final)\s+)?(?:answer|value|result)\s*(?:is|was|should\s+be|[:：=])"
+    r"|^(?:answer|value|result)\s*[:：=]"
+    r"|^(?:答案|结果)\s*(?:是|为|[:：])",
+    re.IGNORECASE,
+)
 
 
 def normalize_answer(text: str) -> str:
@@ -34,20 +40,49 @@ def normalize_answer(text: str) -> str:
     return text.strip()
 
 
-def parse_integer(text: str) -> Optional[int]:
+def canonical_integer(text: str) -> Optional[str]:
+    """十进制整数规范化文本（无前导 +、无多余前导零、-0 归一为 0）；非法返回 None。"""
     norm = normalize_answer(text)
     if not norm or not INT_PATTERN.fullmatch(norm):
         return None
-    return int(norm)
+    return str(int(norm))
 
 
-def match_value(
+def parse_integer(text: str) -> Optional[int]:
+    canon = canonical_integer(text)
+    return None if canon is None else int(canon)
+
+
+def normalize_label_value(value: str, answer_type: str) -> Optional[str]:
+    """标签 gold/stale 的归一化结果；非法格式返回 None。
+
+    integer 要求是规范十进制整数文本（等价于整数值比较的规范化表示）；
+    literal 仅去除首尾空白，必须非空且不含换行。
+    """
+    if not isinstance(value, str):
+        return None
+    if answer_type == "integer":
+        canon = canonical_integer(value)
+        if canon is None:
+            return None
+        if value.strip() != canon:
+            # 非规范写法（如 002 / +2 / -0）不作为标签值，避免读写与等价性歧义
+            return None
+        return canon
+    if answer_type == "literal":
+        norm = normalize_answer(value)
+        if not norm or "\n" in norm or "\r" in norm:
+            return None
+        return norm
+    raise ValueError(f"未知 answer_type：{answer_type!r}")
+
+
+def classify_answer(
     raw_text: str,
-    target: str,
     answer_type: str,
     stop_reason: str,
 ) -> Dict[str, Any]:
-    """按 answer_type 判断 raw_text 是否整串等于 target，并单列格式失败。"""
+    """把原始输出分类为：格式错误 / 合法值（值为规范化后的整数或精确字面量）。"""
     if answer_type not in ("integer", "literal"):
         raise ValueError(f"未知 answer_type：{answer_type!r}")
     if stop_reason not in STOP_REASONS:
@@ -55,7 +90,6 @@ def match_value(
     norm = normalize_answer(raw_text)
     out: Dict[str, Any] = {
         "normalized": norm,
-        "matched": False,
         "format_failure": False,
         "format_reason": None,
         "value": None,
@@ -68,26 +102,53 @@ def match_value(
         out["format_failure"] = True
         out["format_reason"] = "hit_max_new_tokens"
         return out
+    if "\n" in norm or "\r" in norm:
+        out["format_failure"] = True
+        out["format_reason"] = "multiline_answer"
+        return out
     if answer_type == "integer":
-        value = parse_integer(norm)
-        target_value = parse_integer(target)
-        if target_value is None:
-            raise ValueError(f"integer 目标值不合法：{target!r}")
-        if value is None:
+        canon = canonical_integer(norm)
+        if canon is None:
             out["format_failure"] = True
             out["format_reason"] = "not_integer"
             return out
-        out["value"] = value
-        out["matched"] = value == target_value
+        out["normalized"] = canon
+        out["value"] = int(canon)
         return out
-    # literal：区分大小写、整串精确匹配；解释性长句/多行记格式失败
-    target_norm = normalize_answer(target)
-    if "\n" in norm or (" " in norm and norm != target_norm):
+    # literal：区分大小写、整串精确匹配；明确解释性回答或多行记格式失败
+    if EXPLANATORY_LITERAL_RE.search(norm):
         out["format_failure"] = True
-        out["format_reason"] = "explanatory_or_multiline"
+        out["format_reason"] = "explanatory_answer"
         return out
     out["value"] = norm
-    out["matched"] = norm == target_norm
+    return out
+
+
+def match_value(
+    raw_text: str,
+    target: str,
+    answer_type: str,
+    stop_reason: str,
+) -> Dict[str, Any]:
+    """按 answer_type 判断 raw_text 是否整串等于 target；格式错误与匹配分开。"""
+    cls = classify_answer(raw_text, answer_type, stop_reason)
+    out = {
+        "normalized": cls["normalized"],
+        "matched": False,
+        "format_failure": bool(cls["format_failure"]),
+        "format_reason": cls["format_reason"],
+        "value": cls["value"],
+    }
+    if cls["format_failure"]:
+        return out
+    if answer_type == "integer":
+        target_value = parse_integer(target)
+        if target_value is None:
+            raise ValueError(f"integer 目标值不合法：{target!r}")
+        out["matched"] = int(cls["value"]) == target_value
+        return out
+    target_norm = normalize_answer(target)
+    out["matched"] = cls["value"] == target_norm
     return out
 
 
@@ -124,6 +185,7 @@ def score_stale(
             "stale_format_failure": False,
             "stale_format_reason": None,
             "stale_value": None,
+            "stale_normalized": None,
         }
     res = match_value(raw_text, stale, answer_type, stop_reason)
     return {
@@ -132,6 +194,7 @@ def score_stale(
         "stale_format_failure": bool(res["format_failure"]),
         "stale_format_reason": res["format_reason"],
         "stale_value": res["value"],
+        "stale_normalized": res["normalized"],
     }
 
 
@@ -219,6 +282,7 @@ METRIC_COLUMNS = [
     "extra_stale_B_pp",
     "extra_stale_C_pp",
     "extra_stale_D_pp",
+    "stale_n",
     "kl_B_mean",
     "kl_B_median",
     "kl_C_mean",
@@ -231,10 +295,16 @@ METRIC_COLUMNS = [
     "b_gt_c",
     "c_gt_b",
     "b_eq_c",
+    "single_channel_over_tau_n",
+    "b_minus_c_gt_tau",
+    "b_minus_c_lt_neg_tau",
+    "b_minus_c_within_tau",
     "interaction_median",
     "interaction_mean",
     "interaction_pos",
     "interaction_neg",
+    "interaction_neg_over_tau",
+    "interaction_pos_over_tau",
     "kv_increment_median",
     "rec_increment_median",
     "joint_increment_median",
@@ -262,6 +332,7 @@ METRIC_COLUMNS = [
     "d2c_aok_stale_miss_to_hit",
     "d2c_aok_stale_unchanged_hit",
     "d2c_aok_stale_unchanged_miss",
+    "common_coverage",
 ]
 
 
@@ -271,6 +342,7 @@ def summarize_rows(
     *,
     scope: str,
     subset: str,
+    common_coverage: Optional[str] = None,
 ) -> Dict[str, Any]:
     """从逐例 paired 行计算一个子集的全部指标；分母为 0 输出 NA。"""
     n_cases = len(rows)
@@ -282,6 +354,7 @@ def summarize_rows(
             "subset": subset,
             "n_tasks": n_tasks,
             "n_cases": n_cases,
+            "common_coverage": NA if common_coverage is None else common_coverage,
         }
     )
     if n_cases == 0:
@@ -315,6 +388,7 @@ def summarize_rows(
     # 旧值命中率与额外残留率（仅 RETRACT 行有定义；全为 EVICT 时为 NA）
     stale_idx = [i for i in range(n_cases) if stale["A"][i] is not None]
     has_stale = bool(stale_idx)
+    out["stale_n"] = int(len(stale_idx)) if has_stale else 0
     if not has_stale:
         for g in GROUPS:
             out[f"stale_rate_{g}"] = NA
@@ -348,6 +422,13 @@ def summarize_rows(
     out["b_gt_c"] = int(b_gt_c)
     out["c_gt_b"] = int(c_gt_b)
     out["b_eq_c"] = int(b_eq_c)
+    single_channel_over = sum(1 for i in range(n_cases) if max(kl["B"][i], kl["C"][i]) > tau_kl)
+    out["single_channel_over_tau_n"] = int(single_channel_over)
+    b_minus_c_gt = sum(1 for i in range(n_cases) if kl["B"][i] - kl["C"][i] > tau_kl)
+    b_minus_c_lt = sum(1 for i in range(n_cases) if kl["B"][i] - kl["C"][i] < -tau_kl)
+    out["b_minus_c_gt_tau"] = int(b_minus_c_gt)
+    out["b_minus_c_lt_neg_tau"] = int(b_minus_c_lt)
+    out["b_minus_c_within_tau"] = int(n_cases - b_minus_c_gt - b_minus_c_lt)
 
     interactions = [
         float(r["interaction"]) for r in rows if r.get("interaction") not in (None, "", NA)
@@ -356,6 +437,8 @@ def summarize_rows(
     out["interaction_mean"] = _mean(interactions)
     out["interaction_pos"] = int(sum(1 for x in interactions if x > 0))
     out["interaction_neg"] = int(sum(1 for x in interactions if x < 0))
+    out["interaction_neg_over_tau"] = int(sum(1 for x in interactions if x < -tau_kl))
+    out["interaction_pos_over_tau"] = int(sum(1 for x in interactions if x > tau_kl))
 
     for key, col in (
         ("kv_increment_median", "kv_increment"),
@@ -462,6 +545,7 @@ def build_metrics_rows(
     tau_kl: float,
 ) -> List[Dict[str, Any]]:
     """生成全体、语义、RETRACT 子集与主要分层的指标行。"""
+
     def _label_value(value: Any) -> str:
         if value is None or value == "" or value == "null":
             return "null"
@@ -469,7 +553,28 @@ def build_metrics_rows(
             return "1" if value else "0"
         if isinstance(value, float) and value.is_integer():
             return str(int(value))
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in ("true", "false"):
+                return "1" if text == "true" else "0"
         return str(value)
+
+    def _gold_mode(row: Mapping[str, Any]) -> str:
+        raw = row.get("gold_tokens")
+        if raw in (None, "", NA):
+            return "unknown"
+        try:
+            n = int(float(raw))
+        except (TypeError, ValueError):
+            return "unknown"
+        if n <= 0:
+            return "unknown"
+        return "single" if n == 1 else "multi"
+
+    def _get_field(row: Mapping[str, Any], field: str) -> Any:
+        if field == "gold_token_mode":
+            return _gold_mode(row)
+        return row.get(field)
 
     rows: List[Dict[str, Any]] = []
     rows.append(summarize_rows(paired_rows, tau_kl, scope="all", subset="all"))
@@ -492,12 +597,16 @@ def build_metrics_rows(
             r for r in paired_rows if r.get("kind") == kind and r.get("subtype") == subtype
         ]
         if sub:
-            rows.append(summarize_rows(sub, tau_kl, scope="cell", subset=f"kind={kind},subtype={subtype}"))
+            rows.append(
+                summarize_rows(
+                    sub, tau_kl, scope="cell", subset=f"kind={kind},subtype={subtype}"
+                )
+            )
 
     def _add_strata(scope: str, fields: Sequence[str]) -> None:
         buckets: Dict[str, List[Mapping[str, Any]]] = {}
         for r in paired_rows:
-            label = "|".join(f"{f}={_label_value(r.get(f))}" for f in fields)
+            label = "|".join(f"{f}={_label_value(_get_field(r, f))}" for f in fields)
             buckets.setdefault(label, []).append(r)
         for label in sorted(buckets):
             rows.append(
@@ -506,17 +615,50 @@ def build_metrics_rows(
 
     _add_strata("stratum_kind", ("kind",))
     _add_strata("stratum_kind_answer_type", ("kind", "answer_type"))
+    _add_strata("stratum_kind_gold_token_mode", ("kind", "gold_token_mode"))
     _add_strata("stratum_kind_shared_first_token", ("kind", "shared_first_token"))
     _add_strata("stratum_kind_family", ("kind", "family"))
     _add_strata("stratum_kind_evidence_form", ("kind", "evidence_form"))
     _add_strata("stratum_kind_delta_bucket", ("kind", "delta_bucket"))
     _add_strata("stratum_kind_d_bucket", ("kind", "d_bucket"))
     _add_strata("stratum_kind_position_bucket", ("kind", "position_bucket"))
-    # 语义共同的删除/后缀/位置分层（仅描述，不把覆盖不均当语义效应）
-    _add_strata(
-        "common_stratum",
-        ("delta_bucket", "d_bucket", "position_bucket"),
-    )
+    # H3 分组（全样本层面）
+    _add_strata("h3_gold_token_mode", ("gold_token_mode",))
+    _add_strata("h3_shared_first_token", ("shared_first_token",))
+    _add_strata("h3_answer_type", ("answer_type",))
+    _add_strata("h3_evidence_form", ("evidence_form",))
+    _add_strata("h3_family", ("family",))
+    # 共同分层：按 (delta_bucket, d_bucket, position_bucket) 组合分语义列出，
+    # 并标注该组合是否有两语义共同覆盖；单语义组合不得做语义效果归因。
+    combos: Dict[tuple, List[Mapping[str, Any]]] = {}
+    for r in paired_rows:
+        key = (r.get("delta_bucket"), r.get("d_bucket"), r.get("position_bucket"))
+        combos.setdefault(key, []).append(r)
+    combo_labels = []
+    for key, items in combos.items():
+        kinds = sorted({str(x.get("kind")) for x in items})
+        label_parts = [
+            f"delta_bucket={_label_value(key[0])}",
+            f"d_bucket={_label_value(key[1])}",
+            f"position_bucket={_label_value(key[2])}",
+        ]
+        for kind in ("EVICT", "RETRACT"):
+            if kind not in kinds:
+                continue
+            sub = [x for x in items if str(x.get("kind")) == kind]
+            coverage = "both_kinds" if len(kinds) == 2 else f"{kind}_only"
+            label = f"kind={kind}|" + "|".join(label_parts)
+            combo_labels.append((label, sub, coverage))
+    for label, sub, coverage in sorted(combo_labels, key=lambda x: x[0]):
+        rows.append(
+            summarize_rows(
+                sub,
+                tau_kl,
+                scope="common_stratum",
+                subset=label,
+                common_coverage=coverage,
+            )
+        )
     return rows
 
 

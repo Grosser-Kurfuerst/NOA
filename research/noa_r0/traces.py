@@ -43,6 +43,10 @@ CANDIDATE_MARGIN = QUESTION_MARGIN + GENERATION_RESERVE  # 96
 DEFAULT_TASKS_PER_CLASS = 10
 DEFAULT_CANDIDATE_TASKS = 100
 DEFAULT_MAX_NEW_TOKENS = 32
+MIN_VALID_TASKS = 20
+MAX_VALID_TASKS = 50
+DEFAULT_TOTAL_TASKS = 30
+CLASS_KEYS = ("EVICT/redundant", "RETRACT/clean", "RETRACT/coupled")
 HOLDOUT_FRACTION_NUM = 1
 HOLDOUT_FRACTION_DEN = 5  # 20%
 
@@ -170,6 +174,24 @@ class TracesError(Bm.PreflightError):
     """C 阶段输入 / 冻结 / 评分校验失败。"""
 
 
+class TracesGateError(TracesError):
+    """冻结/评估门禁拒绝；status_kind 为 blocked 或 invalid。"""
+
+    status_kind = "invalid"
+
+
+class TracesBlockedError(TracesGateError):
+    """来源/样本不足或无法划分（blocked）。"""
+
+    status_kind = "blocked"
+
+
+class TracesInvalidError(TracesGateError):
+    """规模非法、错配、泄漏或计算错误（invalid）。"""
+
+    status_kind = "invalid"
+
+
 # --------------------------------------------------------------------------- 基础工具
 def hash_order_key(seed: int, instance_id: str) -> str:
     return hashlib.sha256(f"{seed}|{instance_id}".encode("utf-8")).hexdigest()
@@ -225,7 +247,9 @@ def check_script_hashes(research_root: str | Path, recorded: Mapping[str, str], 
             changed.append(rel)
     extra = [rel for rel in current if rel not in recorded]
     if changed or extra:
-        raise TracesError(f"{what}: 脚本哈希与冻结记录不一致（changed={changed}, new={extra}）")
+        raise TracesInvalidError(
+            f"invalid: {what}: 脚本哈希与冻结记录不一致（changed={changed}, new={extra}）"
+        )
 
 
 def file_sha(path: str | Path) -> str:
@@ -1770,6 +1794,7 @@ def build_case_from_label(
         "family",
         "evidence_form",
         "reason",
+        "semantic_review",
     )
     for key in required:
         if key not in label:
@@ -1791,20 +1816,28 @@ def build_case_from_label(
         raise TracesError(f"未知 family：{label['family']!r}")
     if label["evidence_form"] not in EVIDENCE_FORMS:
         raise TracesError(f"未知 evidence_form：{label['evidence_form']!r}")
+    answer_type = label["answer_type"]
+    if not isinstance(label["gold"], str):
+        raise TracesError("gold 必须是字符串")
     if kind == "EVICT":
         if label["stale"] is not None:
             raise TracesError("EVICT 的 stale 必须为 null")
     else:
         if not isinstance(label["stale"], str) or not label["stale"].strip():
             raise TracesError("RETRACT 需要非空 stale")
-        if label["stale"] == label["gold"]:
-            raise TracesError("RETRACT 的 stale 与 gold 不能相同")
-    gold = str(label["gold"])
-    stale = None if label["stale"] is None else str(label["stale"])
-    if not gold.strip():
-        return None, "empty_gold"
-    if label["answer_type"] == "integer" and not INT_RE.fullmatch(gold.strip()):
-        return None, "gold_not_integer"
+    gold_norm_label = S.normalize_label_value(label["gold"], answer_type)
+    if gold_norm_label is None:
+        return None, "invalid_gold_value"
+    if kind == "RETRACT":
+        stale_norm_label = S.normalize_label_value(label["stale"], answer_type)
+        if stale_norm_label is None:
+            return None, "invalid_stale_value"
+        if stale_norm_label == gold_norm_label:
+            return None, "same_normalized_value"
+    else:
+        stale_norm_label = None
+    gold = gold_norm_label
+    stale = stale_norm_label
     question_body = str(label["question"]).strip()
     if not question_body:
         return None, "empty_question"
@@ -1869,12 +1902,58 @@ def build_case_from_label(
     evidence_text = raw_message_text(messages[evidence])
     p_text_all = "\n".join(raw_message_text(messages[i]) for i in range(start, remove))
     p_s_text = p_text_all + "\n" + s_text_all
-    gold_norm = gold.strip()
-    stale_norm = None if stale is None else stale.strip()
+    gold_norm = gold
+    stale_norm = stale
 
     def occurs(haystack: str, needle: str) -> bool:
         pat = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(needle) + r"(?![A-Za-z0-9_])")
         return bool(pat.search(haystack))
+
+    # 人工语义核验记录（结构可审计；语义判断由标注者负责）
+    sr = label["semantic_review"]
+    if not isinstance(sr, dict):
+        raise TracesError("semantic_review 必须是对象")
+    for key in (
+        "comparable",
+        "removed_msg",
+        "evidence_msg",
+        "old_fact",
+        "new_fact",
+        "suffix_mentions_old",
+        "old_reference_messages",
+        "notes",
+    ):
+        if key not in sr:
+            raise TracesError(f"semantic_review 缺少字段 {key}")
+    if isinstance(sr["comparable"], bool) is False or sr["comparable"] is not True:
+        return None, "semantic_not_comparable"
+    if isinstance(sr["removed_msg"], bool) or not isinstance(sr["removed_msg"], int):
+        raise TracesError("semantic_review.removed_msg 必须是整数")
+    if isinstance(sr["evidence_msg"], bool) or not isinstance(sr["evidence_msg"], int):
+        raise TracesError("semantic_review.evidence_msg 必须是整数")
+    if sr["removed_msg"] != remove or sr["evidence_msg"] != evidence:
+        return None, "semantic_review_message_mismatch"
+    for key in ("old_fact", "new_fact", "notes"):
+        if not isinstance(sr[key], str) or not sr[key].strip():
+            return None, f"semantic_review_missing_{key}"
+    if not isinstance(sr["suffix_mentions_old"], bool):
+        raise TracesError("semantic_review.suffix_mentions_old 必须是布尔值")
+    refs = sr["old_reference_messages"]
+    if not isinstance(refs, list):
+        raise TracesError("semantic_review.old_reference_messages 必须是列表")
+    for ref in refs:
+        if not isinstance(ref, dict):
+            raise TracesError("old_reference_messages 元素必须是对象")
+        msg_idx = ref.get("msg")
+        quote = ref.get("quote")
+        if isinstance(msg_idx, bool) or not isinstance(msg_idx, int):
+            return None, "invalid_old_reference_messages"
+        if msg_idx <= remove or msg_idx >= end:
+            return None, "old_reference_outside_suffix"
+        if not isinstance(quote, str) or not quote.strip():
+            return None, "invalid_old_reference_messages"
+        if quote not in raw_message_text(messages[msg_idx]):
+            return None, "old_reference_quote_not_found"
 
     question_text_full = question_body + " " + prompt_suffix if prompt_suffix else question_body
     if occurs(question_text_full, gold_norm):
@@ -1892,17 +1971,32 @@ def build_case_from_label(
     if not occurs(p_s_text, gold_norm):
         return None, "gold_missing_from_edited_history"
     if kind == "EVICT":
+        if sr["suffix_mentions_old"] or refs:
+            return None, "evict_should_not_claim_old_reference"
         if not occurs(x_text, gold_norm):
             return None, "evict_gold_missing_from_removed_block"
     else:
         if not occurs(x_text, stale_norm):
             return None, "stale_missing_from_removed_block"
+        stale_in_suffix = occurs(s_text_all, stale_norm)
         if subtype == "clean":
-            if occurs(p_s_text, stale_norm):
+            if sr["suffix_mentions_old"] or refs:
+                return None, "clean_should_not_claim_old_reference"
+            if stale_in_suffix or occurs(p_s_text, stale_norm):
                 return None, "clean_suffix_mentions_stale"
         else:  # coupled
-            if not occurs(s_text_all, stale_norm):
-                return None, "coupled_missing_stale_reference_in_suffix"
+            if not sr["suffix_mentions_old"]:
+                return None, "coupled_missing_semantic_old_reference"
+            if not refs:
+                return None, "coupled_missing_old_reference_messages"
+            ref_type = sr.get("old_reference_type")
+            if ref_type not in ("literal", "paraphrase"):
+                return None, "coupled_invalid_old_reference_type"
+            if ref_type == "literal":
+                if not stale_in_suffix:
+                    return None, "coupled_literal_reference_not_in_suffix"
+            # 语义等价的自然耦合（如转述旧失败/旧缺陷）允许没有旧值原样出现，
+            # 但必须由已校验的下标+引文记录支撑，不能关闭校验。
 
     gold_ids = encode_list(tokenizer, gold_norm)
     if len(gold_ids) > DEFAULT_MAX_NEW_TOKENS or len(gold_ids) == 0:
@@ -2002,6 +2096,7 @@ def build_case_from_label(
                 "shared_first_token": shared_first,
                 "family_note": label.get("family_note", ""),
                 "reason": label["reason"],
+                "semantic_review": sr,
             },
             "hash_order": hash_order_key(seed, label["instance_id"]),
         },
@@ -2073,6 +2168,7 @@ C_LABEL_FIELDS = (
     "family",
     "evidence_form",
     "reason",
+    "semantic_review",
 )
 
 
@@ -2084,6 +2180,7 @@ def run_freeze(
     seed: int = DEFAULT_SEED,
     preflight: Optional[Mapping[str, Any]] = None,
     tokenizer=None,
+    non_default_reason: Optional[str] = None,
 ) -> int:
     """按标注生成 explore/holdout 划分、manifest 与 excluded.csv。"""
     run = Path(run_dir).resolve()
@@ -2116,7 +2213,24 @@ def run_freeze(
     frozen_suffix = precheck["format_calibration"]["frozen_suffix"]
     cap_total = int(precheck["length_budget"]["cap_total"])
     if cap_total != CAP_TOTAL:
-        raise TracesError(f"precheck cap_total 与冻结实现不一致：{cap_total} != {CAP_TOTAL}")
+        raise TracesInvalidError(f"invalid: precheck cap_total 与冻结实现不一致：{cap_total} != {CAP_TOTAL}")
+    if precheck.get("seed") != seed:
+        raise TracesInvalidError(f"invalid: precheck seed={precheck.get('seed')} 与冻结 seed={seed} 不一致")
+    fb = precheck.get("length_budget", {})
+    try:
+        budget_ok = (
+            int(fb.get("question_margin")) == QUESTION_MARGIN
+            and int(fb.get("generation_reserve")) == GENERATION_RESERVE
+            and int(fb.get("candidate_margin")) == CANDIDATE_MARGIN
+            and int(fb.get("max_history_tokens")) == cap_total - CANDIDATE_MARGIN
+            and int(fb.get("a_c_total_length_cap")) >= CAP_TOTAL
+        )
+    except (TypeError, ValueError):
+        budget_ok = False
+    if not budget_ok:
+        raise TracesInvalidError(f"invalid: precheck length_budget 与冻结配置不一致：{fb}")
+    if frozen_suffix not in (PROMPT_SUFFIX_V1, PROMPT_SUFFIX_V2):
+        raise TracesInvalidError(f"invalid: 未识别的冻结提示后缀：{frozen_suffix!r}")
     hyp_path = c_dir / "hypotheses.md"
     hyp_text = hyp_path.read_text(encoding="utf-8")
     if not hyp_text.strip():
@@ -2148,11 +2262,11 @@ def run_freeze(
     ids = [r["instance_id"] for r in labels]
     if len(ids) != len(set(ids)):
         dup = sorted({x for x in ids if ids.count(x) > 1})
-        raise TracesError(f"labels 中存在重复 instance_id：{dup}")
+        raise TracesInvalidError(f"invalid: labels 中存在重复 instance_id：{dup}")
     keys = [(r["instance_id"], r["trajectory_id"]) for r in labels]
     if len(keys) != len(set(keys)):
         dup = sorted({k for k in keys if keys.count(k) > 1})
-        raise TracesError(f"labels 中存在重复 (instance_id, trajectory_id)：{dup}")
+        raise TracesInvalidError(f"invalid: labels 中存在重复 (instance_id, trajectory_id)：{dup}")
 
     # 读取来源行
     row_map = load_rows_for_keys(dataset_path, keys, include_trajectory=True)
@@ -2210,55 +2324,74 @@ def run_freeze(
         valid_cases.append(case)
 
     if not valid_cases:
-        raise TracesError("没有通过校验的正式候选（blocked）")
-    # 重复 Token 四元组拒绝
+        raise TracesBlockedError("blocked: 没有通过校验的正式候选")
+    # 重复 Token 四元组（样本重复）直接拒绝执行
     seen_quad = {}
-    deduped = []
     for case in valid_cases:
         quad = tuple(tuple(case[k]) for k in ("prefix_ids", "removed_ids", "suffix_ids", "query_ids"))
         if quad in seen_quad:
-            excluded.append(
-                {
-                    "instance_id": case["task_id"],
-                    "trajectory_id": case["source"]["trajectory_id"],
-                    "case_id": case["case_id"],
-                    "reason": "duplicate_token_quadruple",
-                    "detail": seen_quad[quad],
-                }
+            raise TracesInvalidError(
+                f"invalid: 样本 Token 四元组重复：{case['case_id']} 与 {seen_quad[quad]}"
             )
-            continue
         seen_quad[quad] = case["case_id"]
-        deduped.append(case)
-    valid_cases = deduped
     if not valid_cases:
-        raise TracesError("没有通过校验的正式候选（blocked）")
+        raise TracesBlockedError("blocked: 没有通过校验的正式候选")
 
-    # 按类别确定性划分探索/留出（类别 = kind/subtype）
-    explore_cases: List[Dict[str, Any]] = []
-    holdout_cases: List[Dict[str, Any]] = []
-    by_class: Dict[str, List[Dict[str, Any]]] = {}
+    # ---- 正式规模与划分门禁（仅使用过滤后的有效样本数量）----
+    valid_n = len(valid_cases)
+    if valid_n < MIN_VALID_TASKS:
+        raise TracesBlockedError(
+            f"blocked: 有效任务数 {valid_n} < {MIN_VALID_TASKS}（输入标注 {len(labels)}，有效前排除 {len(excluded)}）"
+        )
+    if valid_n > MAX_VALID_TASKS:
+        raise TracesInvalidError(f"invalid: 有效任务数 {valid_n} > {MAX_VALID_TASKS}")
+    by_class: Dict[str, List[Dict[str, Any]]] = {cls: [] for cls in CLASS_KEYS}
     for case in valid_cases:
         cls = f"{case['kind']}/{case['subtype']}"
-        by_class.setdefault(cls, []).append(case)
+        if cls not in by_class:
+            raise TracesInvalidError(f"invalid: 未预期的样本类别 {cls}")
+        by_class[cls].append(case)
+    missing = [cls for cls in CLASS_KEYS if not by_class[cls]]
+    if missing:
+        raise TracesBlockedError(f"blocked: 缺少必需类别 {missing}")
+    for cls in CLASS_KEYS:
+        if len(by_class[cls]) < 2:
+            raise TracesBlockedError(
+                f"blocked: 类别 {cls} 仅 {len(by_class[cls])} 个有效任务，无法同时划分探索与留出"
+            )
+    class_counts = {cls: len(by_class[cls]) for cls in CLASS_KEYS}
+    is_default = valid_n == DEFAULT_TOTAL_TASKS and all(
+        class_counts[cls] == DEFAULT_TASKS_PER_CLASS for cls in CLASS_KEYS
+    )
+    if valid_n == DEFAULT_TOTAL_TASKS and not is_default:
+        raise TracesInvalidError(
+            f"invalid: 默认 30 条规模必须为 10/10/10，实际 {class_counts}"
+        )
     split_rule = {
         "unit": "instance_id",
         "hash": f"sha256('{seed}|' + instance_id) 升序",
         "holdout_fraction": "ceil(20%)",
         "class_key": "kind/subtype",
+        "default_scale": bool(is_default),
     }
+    explore_cases: List[Dict[str, Any]] = []
+    holdout_cases: List[Dict[str, Any]] = []
     counts_by_class: Dict[str, Dict[str, Any]] = {}
-    for cls in sorted(by_class):
+    for cls in CLASS_KEYS:
         items = sorted(
             by_class[cls],
             key=lambda c: (hash_order_key(seed, c["task_id"]), c["task_id"]),
         )
         n = len(items)
-        if n < 2:
-            raise TracesError(
-                f"类别 {cls} 只有 {n} 个有效任务，无法同时保留探索与留出（blocked）"
+        if is_default:
+            n_holdout = 2
+        else:
+            n_holdout = int(math.ceil(n * HOLDOUT_FRACTION_NUM / HOLDOUT_FRACTION_DEN))
+            n_holdout = max(1, min(n - 1, n_holdout))
+        if not (1 <= n_holdout < n):
+            raise TracesBlockedError(
+                f"blocked: 类别 {cls} 的留出入口无法同时满足探索与留出（n={n}, holdout={n_holdout}）"
             )
-        n_holdout = int(math.ceil(n * HOLDOUT_FRACTION_NUM / HOLDOUT_FRACTION_DEN))
-        n_holdout = max(1, min(n - 1, n_holdout))
         ex = items[: n - n_holdout]
         ho = items[n - n_holdout :]
         for case in ex:
@@ -2277,38 +2410,48 @@ def run_freeze(
     explore_ids = {c["task_id"] for c in explore_cases}
     holdout_ids = {c["task_id"] for c in holdout_cases}
     if explore_ids & holdout_ids:
-        raise TracesError(f"探索与留出集合交叉：{sorted(explore_ids & holdout_ids)}")
+        raise TracesInvalidError(f"invalid: 探索与留出集合交叉：{sorted(explore_ids & holdout_ids)}")
     explore_case_ids = {c["case_id"] for c in explore_cases}
     holdout_case_ids = {c["case_id"] for c in holdout_cases}
     if explore_case_ids & holdout_case_ids:
-        raise TracesError("探索与留出 case_id 交叉")
+        raise TracesInvalidError("invalid: 探索与留出 case_id 交叉")
     if len(valid_cases) != len(explore_cases) + len(holdout_cases):
-        raise TracesError("划分后样本数不守恒")
+        raise TracesInvalidError("invalid: 划分后样本数不守恒")
+    if len({c["task_id"] for c in valid_cases}) != valid_n:
+        raise TracesInvalidError("invalid: 有效样本存在重复 task_id")
 
     explore_cases.sort(key=lambda c: (hash_order_key(seed, c["task_id"]), c["case_id"]))
     holdout_cases.sort(key=lambda c: (hash_order_key(seed, c["task_id"]), c["case_id"]))
     n_per_class = {cls: info["n"] for cls, info in counts_by_class.items()}
-    default_scale = sorted(n_per_class) == [
-        "EVICT/redundant",
-        "RETRACT/clean",
-        "RETRACT/coupled",
-    ] and all(v == DEFAULT_TASKS_PER_CLASS for v in n_per_class.values())
+    if is_default and (
+        len(explore_cases) != 24
+        or len(holdout_cases) != 6
+        or any(counts_by_class[cls]["explore"] != 8 or counts_by_class[cls]["holdout"] != 2 for cls in CLASS_KEYS)
+    ):
+        raise TracesInvalidError(
+            f"invalid: 默认 30 条未生成 24/6 划分：explore={len(explore_cases)}, holdout={len(holdout_cases)}"
+        )
     scale = {
-        "default": bool(default_scale),
+        "default": bool(is_default),
+        "non_default": not bool(is_default),
         "target_per_class": DEFAULT_TASKS_PER_CLASS,
         "actual_per_class": n_per_class,
-        "total_valid": len(valid_cases),
+        "total_valid": valid_n,
         "explore": len(explore_cases),
         "holdout": len(holdout_cases),
+        "reason": None
+        if is_default
+        else (
+            non_default_reason
+            if non_default_reason
+            else f"非默认规模：有效任务总数 {valid_n}，各类计数 {class_counts}；补样/缺口原因见 c/selection.md 与 c/excluded.csv"
+        ),
         "warnings": [],
     }
-    if not default_scale:
-        scale["warnings"].append("非默认规模：按 20–50 任务范围与每类 ceil(20%) 留出规则记录缺口")
-    if not (20 <= len(valid_cases) <= 50):
-        scale["warnings"].append(f"有效任务总数 {len(valid_cases)} 不在 20–50 范围内")
-    for cls in ("EVICT/redundant", "RETRACT/clean", "RETRACT/coupled"):
-        if counts_by_class.get(cls, {}).get("n", 0) < 2:
-            scale["warnings"].append(f"类别 {cls} 有效样本不足（缺少探索或留出）")
+    if not is_default and valid_n < 20:
+        scale["warnings"].append(f"有效任务总数 {valid_n} 低于 20")
+    if not is_default and valid_n > 50:
+        scale["warnings"].append(f"有效任务总数 {valid_n} 高于 50")
 
     def _dump_cases(path: Path, cases: Sequence[Dict[str, Any]]) -> None:
         with open(path, "w", encoding="utf-8") as f:
@@ -2384,6 +2527,17 @@ def run_freeze(
             "hypotheses_text_sha256": sha256_text(hyp_text),
         },
         "source_sha256": source_hashes(root),
+        "frozen_config": {
+            "max_new_tokens": DEFAULT_MAX_NEW_TOKENS,
+            "cap_total": CAP_TOTAL,
+            "question_margin": QUESTION_MARGIN,
+            "generation_reserve": GENERATION_RESERVE,
+            "candidate_margin": CANDIDATE_MARGIN,
+            "prompt_suffix": frozen_suffix,
+            "prompt_variant": precheck["format_calibration"]["frozen_variant"],
+            "tau_kl_reference": float(noise["tau_kl"]),
+            "answer_rules": "仅去除首尾空白；integer 整串十进制整数按数值比较；literal 区分大小写整串匹配；空答/截断/违规多行/明确解释性回答记格式失败",
+        },
         "split_rule": split_rule,
         "sampling": precheck.get("sampling", {}),
         "counts": {
@@ -2428,7 +2582,7 @@ def run_freeze(
     U.write_json(manifest_path, manifest)
     print(
         f"FREEZE: valid={len(valid_cases)} explore={len(explore_cases)} "
-        f"holdout={len(holdout_cases)} excluded={len(excluded)} default_scale={default_scale}"
+        f"holdout={len(holdout_cases)} excluded={len(excluded)} default_scale={scale['default']}"
     )
     return 0
 
@@ -2582,118 +2736,471 @@ def _validate_outcome(case: Mapping[str, Any], outcome: Mapping[str, Any]) -> No
 
 
 def hypothesis_summary(paired_rows: Sequence[Mapping[str, Any]], tau_kl: float) -> Dict[str, Any]:
-    """按冻结假设给出支持 / 反转 / 证据不足的计数与 case_id（不改变假设）。"""
+    """按冻结假设给出分项计数、case_id 与分层统计；不改变假设与比较方向。"""
 
-    def _get(row, key, default=None):
+    def _get(row: Mapping[str, Any], key: str, default=None):
         val = row.get(key)
         if val is None or val == "" or val == S.NA:
             return default
         return val
 
+    def _num(row: Mapping[str, Any], key: str, default: float = 0.0) -> float:
+        val = _get(row, key)
+        return default if val is None else float(val)
+
+    def _flag(row: Mapping[str, Any], key: str) -> Optional[bool]:
+        val = _get(row, key)
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(int(val))
+        text = str(val).strip().lower()
+        if text in ("1", "true"):
+            return True
+        if text in ("0", "false"):
+            return False
+        return None
+
+    BRIEF_KEYS = [
+        "n_tasks",
+        "n_cases",
+        "a_correct",
+        "coverage",
+        "format_fail_A",
+        "format_fail_B",
+        "format_fail_C",
+        "format_fail_D",
+        "keep_B",
+        "keep_C",
+        "keep_D",
+        "kl_B_mean",
+        "kl_B_median",
+        "kl_C_mean",
+        "kl_C_median",
+        "kl_D_mean",
+        "kl_D_median",
+        "kl_D_to_add_mean",
+        "kl_D_to_add_median",
+        "kl_A_to_add_mean",
+        "kl_A_to_add_median",
+        "stale_n",
+        "stale_rate_A",
+        "stale_rate_B",
+        "stale_rate_C",
+        "stale_rate_D",
+        "extra_stale_B",
+        "extra_stale_C",
+        "extra_stale_D",
+        "extra_stale_B_pp",
+        "extra_stale_C_pp",
+        "extra_stale_D_pp",
+        "restore_improved",
+        "restore_worsened",
+        "restore_not_exceeded",
+        "d2c_right_to_wrong",
+        "d2c_wrong_to_right",
+        "d2c_unchanged_correct",
+        "d2c_unchanged_wrong",
+        "d2c_stale_hit_to_miss",
+        "d2c_stale_miss_to_hit",
+        "d2c_stale_unchanged_hit",
+        "d2c_stale_unchanged_miss",
+        "d2c_aok_right_to_wrong",
+        "d2c_aok_wrong_to_right",
+        "d2c_aok_unchanged_correct",
+        "d2c_aok_unchanged_wrong",
+        "d2c_aok_stale_hit_to_miss",
+        "d2c_aok_stale_miss_to_hit",
+        "b_gt_c",
+        "c_gt_b",
+        "b_eq_c",
+        "single_channel_over_tau_n",
+        "b_minus_c_gt_tau",
+        "b_minus_c_lt_neg_tau",
+        "b_minus_c_within_tau",
+        "interaction_median",
+        "interaction_mean",
+        "interaction_pos",
+        "interaction_neg",
+        "interaction_neg_over_tau",
+        "interaction_pos_over_tau",
+    ]
+
+    def _brief(rows: Sequence[Mapping[str, Any]], scope: str, subset: str) -> Dict[str, Any]:
+        m = S.summarize_rows(rows, tau_kl, scope=scope, subset=subset)
+        return {k: m[k] for k in BRIEF_KEYS if k in m}
+
+    def _ids(rows: Sequence[Mapping[str, Any]]) -> List[str]:
+        return [str(r.get("case_id")) for r in rows]
+
+    def _tasks(rows: Sequence[Mapping[str, Any]]) -> int:
+        return len({str(r.get("task_id")) for r in rows})
+
     evict = [r for r in paired_rows if r.get("kind") == "EVICT"]
     retract = [r for r in paired_rows if r.get("kind") == "RETRACT"]
-    e_support_all, e_reverse_all, e_insuff = [], [], []
-    e_support_over, e_reverse_over = [], []
-    for r in evict:
-        b, c = float(_get(r, "kl_B")), float(_get(r, "kl_C"))
-        cid = str(r.get("case_id"))
-        if b > c:
-            e_support_all.append(cid)
-        elif c > b:
-            e_reverse_all.append(cid)
-        else:
-            e_insuff.append(cid)
-        diff = b - c
-        if diff > tau_kl:
-            e_support_over.append(cid)
-        elif diff < -tau_kl:
-            e_reverse_over.append(cid)
-    h1 = {
-        "hypothesis": "EVICT 中 E_B > E_C 的倾向在真实轨迹中复现（按题型/位置分层）",
-        "support_case_ids": e_support_all,
-        "reverse_case_ids": e_reverse_all,
-        "insufficient_case_ids": e_insuff,
-        "support_over_tau_case_ids": e_support_over,
-        "reverse_over_tau_case_ids": e_reverse_over,
-        "n_cases": len(evict),
-        "subset_any_channel_over_tau": sum(
-            1 for r in evict if max(float(_get(r, "kl_B")), float(_get(r, "kl_C"))) > tau_kl
-        ),
+    clean = [r for r in retract if r.get("subtype") == "clean"]
+    coupled = [r for r in retract if r.get("subtype") == "coupled"]
+
+    # ---------------- H1 ----------------
+    def _h1(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        raw_b_gt = [r for r in rows if _num(r, "kl_B") > _num(r, "kl_C")]
+        raw_c_gt = [r for r in rows if _num(r, "kl_C") > _num(r, "kl_B")]
+        raw_eq = [r for r in rows if _num(r, "kl_B") == _num(r, "kl_C")]
+        over_subset = [
+            r for r in rows if max(_num(r, "kl_B"), _num(r, "kl_C")) > tau_kl
+        ]
+        subset_b_gt = [r for r in over_subset if _num(r, "kl_B") > _num(r, "kl_C")]
+        subset_c_gt = [r for r in over_subset if _num(r, "kl_C") > _num(r, "kl_B")]
+        subset_eq = [r for r in over_subset if _num(r, "kl_B") == _num(r, "kl_C")]
+        support = [r for r in rows if _num(r, "kl_B") - _num(r, "kl_C") > tau_kl]
+        reverse = [r for r in rows if _num(r, "kl_B") - _num(r, "kl_C") < -tau_kl]
+        insufficient = [
+            r for r in rows if abs(_num(r, "kl_B") - _num(r, "kl_C")) <= tau_kl
+        ]
+        # 互斥且完整检查
+        if not (len(support) + len(reverse) + len(insufficient) == len(rows)):
+            raise RuntimeError("H1 超参考分类未构成完整互斥划分")
+        return {
+            "hypothesis": "EVICT 中 E_B > E_C 的倾向在真实轨迹中复现（按题型/位置分层）",
+            "n_cases": len(rows),
+            "n_tasks": _tasks(rows),
+            "raw": {
+                "b_gt_c": len(raw_b_gt),
+                "c_gt_b": len(raw_c_gt),
+                "b_eq_c": len(raw_eq),
+                "b_gt_c_case_ids": _ids(raw_b_gt),
+                "c_gt_b_case_ids": _ids(raw_c_gt),
+                "b_eq_c_case_ids": _ids(raw_eq),
+            },
+            "single_channel_over_tau_subset": {
+                "tau_kl": tau_kl,
+                "rule": "max(E_B,E_C) > tau_kl",
+                "n_cases": len(over_subset),
+                "n_tasks": _tasks(over_subset),
+                "b_gt_c": len(subset_b_gt),
+                "c_gt_b": len(subset_c_gt),
+                "b_eq_c": len(subset_eq),
+                "case_ids": _ids(over_subset),
+                "b_gt_c_case_ids": _ids(subset_b_gt),
+                "c_gt_b_case_ids": _ids(subset_c_gt),
+                "b_eq_c_case_ids": _ids(subset_eq),
+            },
+            "by_tau": {
+                "rule": "B−C > τKL 支持；B−C < −τKL 反转；其余证据不足（互斥完整）",
+                "support": {
+                    "n": len(support),
+                    "n_tasks": _tasks(support),
+                    "case_ids": _ids(support),
+                },
+                "reverse": {
+                    "n": len(reverse),
+                    "n_tasks": _tasks(reverse),
+                    "case_ids": _ids(reverse),
+                },
+                "insufficient": {
+                    "n": len(insufficient),
+                    "n_tasks": _tasks(insufficient),
+                    "case_ids": _ids(insufficient),
+                },
+                "_compat_support_case_ids": _ids(support),
+                "_compat_reverse_case_ids": _ids(reverse),
+                "_compat_insufficient_case_ids": _ids(insufficient),
+            },
+            "metrics": _brief(rows, "h1", "kind=EVICT"),
+        }
+
+    h1_block = _h1(evict) if evict else {
+        "hypothesis": "EVICT 中 E_B > E_C 的倾向在真实轨迹中复现",
+        "n_cases": 0,
+        "n_tasks": 0,
+        "raw": {"b_gt_c": 0, "c_gt_b": 0, "b_eq_c": 0, "b_gt_c_case_ids": [], "c_gt_b_case_ids": [], "b_eq_c_case_ids": []},
+        "single_channel_over_tau_subset": {"n_cases": 0, "n_tasks": 0, "b_gt_c": 0, "c_gt_b": 0, "b_eq_c": 0, "case_ids": [], "b_gt_c_case_ids": [], "c_gt_b_case_ids": [], "b_eq_c_case_ids": []},
+        "by_tau": {"support": {"n": 0, "n_tasks": 0, "case_ids": []}, "reverse": {"n": 0, "n_tasks": 0, "case_ids": []}, "insufficient": {"n": 0, "n_tasks": 0, "case_ids": []}},
+        "metrics": {},
     }
-    neg_inter_all, neg_inter_over = [], []
-    d2c_kl_up, d2c_kl_down, d2c_kl_flat = [], [], []
-    d2c_r2w, d2c_w2r = [], []
-    d2c_hit_to_miss, d2c_miss_to_hit = [], []
-    for r in retract:
-        cid = str(r.get("case_id"))
-        inter = float(_get(r, "interaction", 0.0))
-        if inter < 0:
-            neg_inter_all.append(cid)
-        if inter < -tau_kl:
-            neg_inter_over.append(cid)
-        delta = float(_get(r, "kv_restore_delta", 0.0))
-        if delta < -tau_kl:
-            d2c_kl_up.append(cid)
-        elif delta > tau_kl:
-            d2c_kl_down.append(cid)
-        else:
-            d2c_kl_flat.append(cid)
-        cd = bool(int(_get(r, "correct_D", 0)))
-        cc = bool(int(_get(r, "correct_C", 0)))
-        if cd and not cc:
-            d2c_r2w.append(cid)
-        elif cc and not cd:
-            d2c_w2r.append(cid)
-        sd = _get(r, "stale_hit_D")
-        sc = _get(r, "stale_hit_C")
-        if sd is not None and sc is not None:
-            sd_b, sc_b = bool(int(sd)), bool(int(sc))
-            if sd_b and not sc_b:
-                d2c_hit_to_miss.append(cid)
-            elif sc_b and not sd_b:
-                d2c_miss_to_hit.append(cid)
-    h2 = {
-        "hypothesis": "RETRACT 中负交互更常见；D→C 换回精确 KV 可能 KL 增大、完整答案由对变错或改答旧值",
-        "negative_interaction_case_ids": neg_inter_all,
-        "negative_interaction_over_tau_case_ids": neg_inter_over,
-        "d2c_kl_increased_case_ids": d2c_kl_up,
-        "d2c_kl_decreased_case_ids": d2c_kl_down,
-        "d2c_kl_within_tau_case_ids": d2c_kl_flat,
-        "d2c_right_to_wrong_case_ids": d2c_r2w,
-        "d2c_wrong_to_right_case_ids": d2c_w2r,
-        "d2c_stale_hit_to_miss_case_ids": d2c_hit_to_miss,
-        "d2c_stale_miss_to_hit_case_ids": d2c_miss_to_hit,
-        "n_cases": len(retract),
-    }
-    strata = {}
-    for label, field in (
-        ("answer_type", "answer_type"),
-        ("shared_first_token", "shared_first_token"),
-        ("evidence_form", "evidence_form"),
-        ("family", "family"),
-    ):
-        buckets: Dict[str, List[Mapping[str, Any]]] = {}
-        for r in paired_rows:
-            key = str(r.get(field))
-            buckets.setdefault(key, []).append(r)
-        strata[label] = {}
-        for key, rows in sorted(buckets.items()):
-            count = len(rows)
-            a_ok = sum(1 for r in rows if bool(int(_get(r, "correct_A", 0))))
-            d_ok = sum(1 for r in rows if bool(int(_get(r, "correct_D", 0))))
-            kl_med = statistics.median([float(_get(r, "kl_D")) for r in rows]) if rows else None
-            strata[label][key] = {
-                "n": count,
-                "a_correct": a_ok,
-                "d_correct": d_ok,
-                "kl_D_median": float(kl_med) if kl_med is not None else S.NA,
-                "insufficient": count == 0,
+    h1_block["support_case_ids"] = h1_block["by_tau"]["support"]["case_ids"]
+    h1_block["reverse_case_ids"] = h1_block["by_tau"]["reverse"]["case_ids"]
+    h1_block["insufficient_case_ids"] = h1_block["by_tau"]["insufficient"]["case_ids"]
+    h1_block["support_over_tau_case_ids"] = h1_block["by_tau"]["support"]["case_ids"]
+    h1_block["reverse_over_tau_case_ids"] = h1_block["by_tau"]["reverse"]["case_ids"]
+
+    # ---------------- H2 ----------------
+    def _h2(rows: Sequence[Mapping[str, Any]], label: str) -> Dict[str, Any]:
+        neg = [r for r in rows if _num(r, "interaction") < 0]
+        pos = [r for r in rows if _num(r, "interaction") > 0]
+        zero = [r for r in rows if _num(r, "interaction") == 0]
+        neg_over = [r for r in rows if _num(r, "interaction") < -tau_kl]
+        pos_over = [r for r in rows if _num(r, "interaction") > tau_kl]
+        insuff_inter = [
+            r for r in rows if abs(_num(r, "interaction")) <= tau_kl
+        ]
+        if not (len(neg) + len(pos) + len(zero) == len(rows)):
+            raise RuntimeError(f"H2 {label} 交互方向分类不守恒")
+        kl_improved = [r for r in rows if _num(r, "kv_restore_delta") > tau_kl]
+        kl_worsened = [r for r in rows if _num(r, "kv_restore_delta") < -tau_kl]
+        kl_flat = [
+            r for r in rows if abs(_num(r, "kv_restore_delta")) <= tau_kl
+        ]
+        if not (len(kl_improved) + len(kl_worsened) + len(kl_flat) == len(rows)):
+            raise RuntimeError(f"H2 {label} D→C KL 分类不守恒")
+
+        def _flips(selection: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+            r2w, w2r, uc, uw = [], [], [], []
+            for r in selection:
+                cd = _flag(r, "correct_D")
+                cc = _flag(r, "correct_C")
+                if cd is None or cc is None:
+                    continue
+                if cd and not cc:
+                    r2w.append(r)
+                elif cc and not cd:
+                    w2r.append(r)
+                elif cd and cc:
+                    uc.append(r)
+                else:
+                    uw.append(r)
+            return {
+                "n": len(selection),
+                "right_to_wrong": len(r2w),
+                "wrong_to_right": len(w2r),
+                "unchanged_correct": len(uc),
+                "unchanged_wrong": len(uw),
+                "right_to_wrong_case_ids": _ids(r2w),
+                "wrong_to_right_case_ids": _ids(w2r),
+                "unchanged_correct_case_ids": _ids(uc),
+                "unchanged_wrong_case_ids": _ids(uw),
             }
-    h3 = {
-        "hypothesis": "多 Token / 自然叙述答案相对单 Token / 结构化键值可能有更大偏差或更低保持率（探索性分层）",
-        "strata": strata,
+
+        aok_rows = [r for r in rows if _flag(r, "correct_A") is True]
+        flips_all = _flips(rows)
+        flips_aok = _flips(aok_rows)
+
+        # 旧值命中：原始率、额外残留率及分母
+        has_stale = bool(rows) and all(_flag(r, "stale_hit_A") is not None for r in rows)
+        if has_stale:
+            n_stale = len(rows)
+            hits = {
+                g: [r for r in rows if _flag(r, f"stale_hit_{g}") is True] for g in ("A", "B", "C", "D")
+            }
+            stale_rates = {g: len(hits[g]) / n_stale for g in ("A", "B", "C", "D")}
+            stale_block: Dict[str, Any] = {
+                "denominator": n_stale,
+                "case_ids": _ids(rows),
+                "hits": {g: len(hits[g]) for g in ("A", "B", "C", "D")},
+                "hit_case_ids": {g: _ids(hits[g]) for g in ("A", "B", "C", "D")},
+                "rates": stale_rates,
+                "extra_residue": {},
+            }
+            for g in ("B", "C", "D"):
+                stale_block["extra_residue"][g] = {
+                    "denominator": n_stale,
+                    "diff_rate": stale_rates[g] - stale_rates["A"],
+                    "diff_percentage_points": 100.0 * (stale_rates[g] - stale_rates["A"]),
+                }
+            # D→C 旧值命中变化
+            def _stale_flips(selection: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+                h2m, m2h, uh, um = [], [], [], []
+                for r in selection:
+                    sd, sc = _flag(r, "stale_hit_D"), _flag(r, "stale_hit_C")
+                    if sd is None or sc is None:
+                        continue
+                    if sd and not sc:
+                        h2m.append(r)
+                    elif sc and not sd:
+                        m2h.append(r)
+                    elif sd and sc:
+                        uh.append(r)
+                    else:
+                        um.append(r)
+                return {
+                    "hit_to_miss": len(h2m),
+                    "miss_to_hit": len(m2h),
+                    "unchanged_hit": len(uh),
+                    "unchanged_miss": len(um),
+                    "hit_to_miss_case_ids": _ids(h2m),
+                    "miss_to_hit_case_ids": _ids(m2h),
+                    "unchanged_hit_case_ids": _ids(uh),
+                    "unchanged_miss_case_ids": _ids(um),
+                }
+
+            stale_block["d2c_transitions_all"] = _stale_flips(rows)
+            stale_block["d2c_transitions_aok"] = _stale_flips(aok_rows)
+        else:
+            stale_block = {
+                "denominator": 0,
+                "case_ids": [],
+                "hits": {g: S.NA for g in ("A", "B", "C", "D")},
+                "rates": {g: S.NA for g in ("A", "B", "C", "D")},
+                "extra_residue": {g: {"denominator": 0, "diff_rate": S.NA, "diff_percentage_points": S.NA} for g in ("B", "C", "D")},
+                "d2c_transitions_all": {"hit_to_miss": S.NA, "miss_to_hit": S.NA, "unchanged_hit": S.NA, "unchanged_miss": S.NA, "hit_to_miss_case_ids": [], "miss_to_hit_case_ids": [], "unchanged_hit_case_ids": [], "unchanged_miss_case_ids": []},
+                "d2c_transitions_aok": {"hit_to_miss": S.NA, "miss_to_hit": S.NA, "unchanged_hit": S.NA, "unchanged_miss": S.NA, "hit_to_miss_case_ids": [], "miss_to_hit_case_ids": [], "unchanged_hit_case_ids": [], "unchanged_miss_case_ids": []},
+            }
+        return {
+            "label": label,
+            "n_cases": len(rows),
+            "n_tasks": _tasks(rows),
+            "interaction": {
+                "raw_negative": len(neg),
+                "raw_positive": len(pos),
+                "raw_zero": len(zero),
+                "negative_case_ids": _ids(neg),
+                "positive_case_ids": _ids(pos),
+                "zero_case_ids": _ids(zero),
+                "negative_over_tau": len(neg_over),
+                "positive_over_tau": len(pos_over),
+                "within_tau": len(insuff_inter),
+                "negative_over_tau_case_ids": _ids(neg_over),
+                "positive_over_tau_case_ids": _ids(pos_over),
+                "within_tau_case_ids": _ids(insuff_inter),
+                "note": "负交互只表示联合增量小于单通道增量之和，不能直接解释为模型内部因果抵消。",
+            },
+            "d2c_kl": {
+                "improved": len(kl_improved),
+                "worsened": len(kl_worsened),
+                "not_exceeded": len(kl_flat),
+                "improved_case_ids": _ids(kl_improved),
+                "worsened_case_ids": _ids(kl_worsened),
+                "not_exceeded_case_ids": _ids(kl_flat),
+                "rule": "E_D−E_C > τKL 改善；< −τKL 恶化；其余未超参考",
+            },
+            "d2c_answer_flips_all": flips_all,
+            "d2c_answer_flips_a_correct": flips_aok,
+            "stale": stale_block,
+            "metrics": _brief(rows, f"h2_{label}", f"h2={label}"),
+        }
+
+    h2_retract = _h2(retract, "RETRACT") if retract else {"label": "RETRACT", "n_cases": 0, "n_tasks": 0}
+    h2_clean = _h2(clean, "RETRACT_clean") if clean else {"label": "RETRACT_clean", "n_cases": 0, "n_tasks": 0}
+    h2_coupled = _h2(coupled, "RETRACT_coupled") if coupled else {"label": "RETRACT_coupled", "n_cases": 0, "n_tasks": 0}
+    h2_evict = _h2(evict, "EVICT") if evict else {"label": "EVICT", "n_cases": 0, "n_tasks": 0}
+    h2_block = {
+        "hypothesis": "RETRACT 中负交互更常见；D→C 换回精确 KV 可能 KL 增大、完整答案由对变错或改答旧值",
+        "retract": h2_retract,
+        "clean": h2_clean,
+        "coupled": h2_coupled,
+        "evict_comparison": {
+            "n_cases": h2_evict.get("n_cases", 0),
+            "negative_interaction": h2_evict.get("interaction", {}).get("negative_over_tau", S.NA),
+            "negative_interaction_raw": h2_evict.get("interaction", {}).get("raw_negative", S.NA),
+            "positive_interaction_raw": h2_evict.get("interaction", {}).get("raw_positive", S.NA),
+            "positive_interaction_over_tau": h2_evict.get("interaction", {}).get("positive_over_tau", S.NA),
+            "d2c_kl_improved": h2_evict.get("d2c_kl", {}).get("improved", S.NA),
+            "d2c_kl_worsened": h2_evict.get("d2c_kl", {}).get("worsened", S.NA),
+            "d2c_kl_not_exceeded": h2_evict.get("d2c_kl", {}).get("not_exceeded", S.NA),
+        },
+        # 兼容旧字段
+        "negative_interaction_case_ids": h2_retract.get("interaction", {}).get("negative_case_ids", []),
+        "negative_interaction_over_tau_case_ids": h2_retract.get("interaction", {}).get("negative_over_tau_case_ids", []),
+        "d2c_kl_increased_case_ids": h2_retract.get("d2c_kl", {}).get("worsened_case_ids", []),
+        "d2c_kl_decreased_case_ids": h2_retract.get("d2c_kl", {}).get("improved_case_ids", []),
+        "d2c_kl_within_tau_case_ids": h2_retract.get("d2c_kl", {}).get("not_exceeded_case_ids", []),
+        "d2c_right_to_wrong_case_ids": h2_retract.get("d2c_answer_flips_all", {}).get("right_to_wrong_case_ids", []),
+        "d2c_wrong_to_right_case_ids": h2_retract.get("d2c_answer_flips_all", {}).get("wrong_to_right_case_ids", []),
+        "d2c_stale_hit_to_miss_case_ids": h2_retract.get("stale", {}).get("d2c_transitions_all", {}).get("hit_to_miss_case_ids", []),
+        "d2c_stale_miss_to_hit_case_ids": h2_retract.get("stale", {}).get("d2c_transitions_all", {}).get("miss_to_hit_case_ids", []),
     }
-    return {"h1_evict": h1, "h2_retract": h2, "h3_strata": h3}
+
+    # ---------------- H3 ----------------
+    def _gold_mode(row: Mapping[str, Any]) -> str:
+        raw = _get(row, "gold_tokens")
+        if raw is None:
+            return "unknown"
+        try:
+            n = int(float(raw))
+        except (TypeError, ValueError):
+            return "unknown"
+        return "single" if n == 1 else ("multi" if n > 1 else "unknown")
+
+    def _value_key(value: Any) -> str:
+        if value is None or value == "" or value == "null":
+            return "null"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, float) and value.is_integer():
+            return "true" if int(value) == 1 else ("false" if int(value) == 0 else str(int(value)))
+        text = str(value).strip().lower()
+        if text in ("true", "false"):
+            return text
+        if text in ("0", "1") and field_name == "shared_first_token":
+            return "false" if text == "0" else "true"
+        return str(value)
+
+    field_name = ""
+
+    def _h3_field(field: str, rows: Sequence[Mapping[str, Any]], fixed_buckets: Sequence[str] = ()) -> Dict[str, Any]:
+        nonlocal field_name
+        field_name = field
+        buckets: Dict[str, List[Mapping[str, Any]]] = {}
+        for r in rows:
+            if field == "gold_token_mode":
+                key = _gold_mode(r)
+            else:
+                key = _value_key(_get(r, field))
+            buckets.setdefault(key, []).append(r)
+        keys = sorted(set(list(fixed_buckets) + list(buckets.keys())))
+        out: Dict[str, Any] = {}
+        for key in keys:
+            sub = buckets.get(key, [])
+            if not sub:
+                out[key] = {"n_cases": 0, "n_tasks": 0, "insufficient": True}
+                continue
+            m = _brief(sub, f"h3_{field}", f"{field}={key}")
+            m["insufficient"] = bool(m["n_cases"] < 3 or m["a_correct"] < 2)
+            m["case_ids"] = _ids(sub)
+            out[key] = m
+        return out
+
+    h3_block = {
+        "hypothesis": "多 Token / 自然叙述答案相对单 Token / 结构化键值可能有更大偏差或更低保持率（探索性分层）",
+        "fields": {
+            "gold_token_mode": _h3_field("gold_token_mode", paired_rows, ("single", "multi")),
+            "shared_first_token": _h3_field("shared_first_token", paired_rows, ("false", "true")),
+            "answer_type": _h3_field("answer_type", paired_rows, ("integer", "literal")),
+            "evidence_form": _h3_field("evidence_form", paired_rows),
+            "family": _h3_field("family", paired_rows),
+        },
+        "note": "样本不足（n<3 或 A 正确数<2）的层标记 insufficient=true，禁止将其差异当作有效分层效应。",
+    }
+
+    # ---------------- 共同分层 ----------------
+    combos: Dict[tuple, Dict[str, List[Mapping[str, Any]]]] = {}
+    for r in paired_rows:
+        key = (
+            str(r.get("delta_bucket")),
+            str(r.get("d_bucket")),
+            str(r.get("position_bucket")),
+        )
+        combos.setdefault(key, {}).setdefault(str(r.get("kind")), []).append(r)
+    common_strata = []
+    for key in sorted(combos):
+        kinds = sorted(combos[key].keys())
+        has_both = len(kinds) == 2
+        entry: Dict[str, Any] = {
+            "delta_bucket": key[0],
+            "d_bucket": key[1],
+            "position_bucket": key[2],
+            "kinds_present": kinds,
+            "has_both_semantics": bool(has_both),
+            "allow_semantic_attribution": bool(has_both),
+            "note": "两语义共同覆盖，可做描述性语义对照" if has_both else "仅单一语义覆盖，只能描述，禁止语义效果归因",
+            "groups": {},
+        }
+        for kind in kinds:
+            rows_k = combos[key][kind]
+            m = _brief(rows_k, "common_stratum", f"kind={kind}|delta_bucket={key[0]}|d_bucket={key[1]}|position_bucket={key[2]}")
+            m["case_ids"] = _ids(rows_k)
+            entry["groups"][kind] = m
+        common_strata.append(entry)
+
+    return {
+        "h1_evict": h1_block,
+        "h2_retract": h2_block,
+        "h3_strata": h3_block,
+        "common_strata": common_strata,
+        "common_strata_note": "共同分层按 (delta_bucket, d_bucket, position_bucket) 分语义列出；仅单语义覆盖的组合不得做语义效果归因。",
+    }
 
 
 def _write_c_report(
@@ -2704,84 +3211,186 @@ def _write_c_report(
     paired_rows: Sequence[Mapping[str, Any]],
     hyp: Mapping[str, Any],
 ) -> None:
-    def med(col, kind=None, subtype=None):
-        rows = [
-            r
-            for r in paired_rows
-            if (kind is None or r.get("kind") == kind)
-            and (subtype is None or r.get("subtype") == subtype)
-        ]
-        vals = [float(r[col]) for r in rows if r.get(col) not in (None, "", S.NA)]
-        return (statistics.median(vals) if vals else float("nan"), len(vals))
-
     def fmt(v):
-        return "NA" if isinstance(v, str) else (f"{v:.4g}" if isinstance(v, float) else str(v))
+        if isinstance(v, str):
+            return v
+        if isinstance(v, float):
+            return f"{v:.4g}"
+        return str(v)
 
-    by_subset = {row["subset"]: row for row in metric_rows}
+    by_key = {(row["scope"], row["subset"]): row for row in metric_rows}
     lines = [
         "## C · R0-C 真实轨迹验证（程序自动汇总）",
         f"- run_id: `{status['run_id']}`；split: `{status['split']}`；状态: **{status['status']}**",
         f"- 计数: explore_cases={status['counts']['explore_cases']}，groups={status['counts']['group_records']}，"
-        f"paired={status['counts']['paired_rows']}，holdout_predictions={status['counts']['holdout_predictions']}",
-        f"- 冻结 τKL 参考: {status['tau_kl_frozen']}（仅作旧 KL 描述性参考，不是加性指标显著性阈值）",
+        f"paired={status['counts']['paired_rows']}，holdout_cases={status['counts']['holdout_cases']}，"
+        f"holdout_predictions={status['counts']['holdout_predictions']}",
+        f"- 冻结规模校验: {json.dumps(status.get('frozen_scale_validation', {}), ensure_ascii=False)}",
+        f"- 冻结 τKL 参考: {status['tau_kl_frozen']}（仅作旧 KL 描述性参考，不是加性指标显著性阈值；"
+        f"两项加性 KL 不参与 D0 门禁）",
+        f"- 固定生成上限 max_new_tokens={status.get('max_new_tokens')}；诊断数值修正记录数="
+        f"{len(status.get('diagnostic_corrections', []))}",
         f"- 冻结假设: `c/hypotheses.md`（sha256={status['hypotheses_sha256'][:16]}…）",
         "",
-        "| 子集 | n | A 答对数 | 覆盖率 | 保持率 B/C/D | 格式失败 A/B/C/D | 额外旧值残留 B/C/D (pp) | KL 中位 B/C/D |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "### 全体与子集指标（对照 c/metrics.csv）",
+        "",
+        "| scope | subset | n_tasks | n_cases | A 答对 | 覆盖率 | 保持率 B/C/D | 格式失败 A/B/C/D | 旧值分母 | 额外残留 B/C/D (pp) | KL 均值 B/C/D | KL 中位 B/C/D |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for subset in ("all", "kind=EVICT", "subtype=clean", "subtype=coupled"):
-        row = by_subset.get(subset)
+    wanted = [
+        ("all", "all"),
+        ("kind", "kind=EVICT"),
+        ("kind", "kind=RETRACT"),
+        ("subtype", "subtype=clean"),
+        ("subtype", "subtype=coupled"),
+        ("cell", "kind=RETRACT,subtype=clean"),
+        ("cell", "kind=RETRACT,subtype=coupled"),
+    ]
+    for scope, subset in wanted:
+        row = by_key.get((scope, subset))
         if not row:
             continue
         keep = "/".join(fmt(row[f"keep_{g}"]) for g in ("B", "C", "D"))
         fmtf = "/".join(str(row[f"format_fail_{g}"]) for g in ("A", "B", "C", "D"))
         extra = "/".join(fmt(row[f"extra_stale_{g}_pp"]) for g in ("B", "C", "D"))
-        kls = "/".join(fmt(row[f"kl_{g}_median"]) for g in ("B", "C", "D"))
+        means = "/".join(fmt(row[f"kl_{g}_mean"]) for g in ("B", "C", "D"))
+        meds = "/".join(fmt(row[f"kl_{g}_median"]) for g in ("B", "C", "D"))
         lines.append(
-            f"| {subset} | {row['n_cases']} | {row['a_correct']} | {fmt(row['coverage'])} | {keep} | {fmtf} | {extra} | {kls} |"
+            f"| {scope} | {subset} | {row['n_tasks']} | {row['n_cases']} | {row['a_correct']} | "
+            f"{fmt(row['coverage'])} | {keep} | {fmtf} | {row['stale_n']} | {extra} | {means} | {meds} |"
         )
+
     lines += [
         "",
         "### 加性诊断与 D→C 配对变化",
         "",
-        "| 子集 | kl_D_to_add 中位/均值 | kl_A_to_add 中位/均值 | E_D−E_C 中位 | 改善/恶化/未超参考 | D→C 对转错/错转对 | 旧值命中减少/增加 |",
+        "| 子集 | kl_D_to_add 中位/均值 | kl_A_to_add 中位/均值 | E_D−E_C 中位 | 改善/恶化/未超参考 | D→C 对转错/错转对/不变对/不变错 | D→C 旧值 hit→miss / miss→hit |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for subset in ("all", "kind=EVICT", "subtype=clean", "subtype=coupled"):
-        row = by_subset.get(subset)
+    for scope, subset in wanted[:5]:
+        row = by_key.get((scope, subset))
         if not row:
             continue
+        flips = (
+            f"{row['d2c_right_to_wrong']}/{row['d2c_wrong_to_right']}/"
+            f"{row['d2c_unchanged_correct']}/{row['d2c_unchanged_wrong']}"
+        )
+        stale_flips = f"{fmt(row['d2c_stale_hit_to_miss'])}/{fmt(row['d2c_stale_miss_to_hit'])}"
         lines.append(
             f"| {subset} | {fmt(row['kl_D_to_add_median'])} / {fmt(row['kl_D_to_add_mean'])} | "
             f"{fmt(row['kl_A_to_add_median'])} / {fmt(row['kl_A_to_add_mean'])} | "
             f"{fmt(row['kv_restore_delta_median'])} | "
             f"{row['restore_improved']}/{row['restore_worsened']}/{row['restore_not_exceeded']} | "
-            f"{row['d2c_right_to_wrong']}/{row['d2c_wrong_to_right']} | "
-            f"{fmt(row['d2c_stale_hit_to_miss'])}/{fmt(row['d2c_stale_miss_to_hit'])} |"
+            f"{flips} | {stale_flips} |"
         )
-    h1, h2 = hyp["h1_evict"], hyp["h2_retract"]
+
+    h1 = hyp["h1_evict"]
+    h2 = hyp["h2_retract"]
     lines += [
         "",
-        "### 冻结假设对照（支持、反转、证据不足）",
+        "### H1 · EVICT 误差方向（原始方向与 ±τKL 三类分开）",
         "",
-        f"- H1（EVICT E_B>E_C）：support={len(h1['support_case_ids'])}，reverse={len(h1['reverse_case_ids'])}，"
-        f"insufficient={len(h1['insufficient_case_ids'])}；超 τKL 支持/反转="
-        f"{len(h1['support_over_tau_case_ids'])}/{len(h1['reverse_over_tau_case_ids'])}。",
-        f"  - support case_id: {', '.join(h1['support_case_ids']) or '无'}",
-        f"  - reverse case_id: {', '.join(h1['reverse_case_ids']) or '无'}",
-        f"  - insufficient case_id: {', '.join(h1['insufficient_case_ids']) or '无'}",
-        f"- H2（RETRACT 负交互与 D→C）：负交互={len(h2['negative_interaction_case_ids'])}（超 τKL {len(h2['negative_interaction_over_tau_case_ids'])}），"
-        f"D→C KL 增大/减小/未超参考={len(h2['d2c_kl_increased_case_ids'])}/{len(h2['d2c_kl_decreased_case_ids'])}/{len(h2['d2c_kl_within_tau_case_ids'])}，"
-        f"对转错/错转对={len(h2['d2c_right_to_wrong_case_ids'])}/{len(h2['d2c_wrong_to_right_case_ids'])}，"
-        f"旧值命中 D→C 消失={len(h2['d2c_stale_hit_to_miss_case_ids'])}，"
-        f"D→C 新增={len(h2['d2c_stale_miss_to_hit_case_ids'])}。",
-        f"  - 负交互 case_id: {', '.join(h2['negative_interaction_case_ids']) or '无'}",
-        f"  - D→C KL 增大 case_id: {', '.join(h2['d2c_kl_increased_case_ids']) or '无'}",
-        f"  - D→C 对转错 case_id: {', '.join(h2['d2c_right_to_wrong_case_ids']) or '无'}",
-        "- H3（答案类型/证据形式分层）：详见 c/metrics.csv 的 stratum_* 行；样本不足的层标记 NA 并待复核。",
+        f"- 假设: {h1['hypothesis']}；n_cases={h1['n_cases']}，n_tasks={h1['n_tasks']}",
+        f"- 原始方向: B>C={h1['raw']['b_gt_c']}，C>B={h1['raw']['c_gt_b']}，B=C={h1['raw']['b_eq_c']}",
+        f"- 至少一个单通道 > τKL 子集: n_cases={h1['single_channel_over_tau_subset']['n_cases']}，"
+        f"n_tasks={h1['single_channel_over_tau_subset']['n_tasks']}，"
+        f"B>C={h1['single_channel_over_tau_subset']['b_gt_c']}，"
+        f"C>B={h1['single_channel_over_tau_subset']['c_gt_b']}，"
+        f"B=C={h1['single_channel_over_tau_subset']['b_eq_c']}",
+        f"- 按 ±τKL 的三类（互斥完整）: 支持(B−C>τKL)={h1['by_tau']['support']['n']}，"
+        f"反转(B−C<−τKL)={h1['by_tau']['reverse']['n']}，"
+        f"证据不足={h1['by_tau']['insufficient']['n']}",
+        f"  - 支持 case_id: {', '.join(h1['by_tau']['support']['case_ids']) or '无'}",
+        f"  - 反转 case_id: {', '.join(h1['by_tau']['reverse']['case_ids']) or '无'}",
+        f"  - 证据不足 case_id: {', '.join(h1['by_tau']['insufficient']['case_ids']) or '无'}",
         "",
-        "- 说明: 本节目录由 evaluate 命令自动写出，仅描述本次数据事实；C 阶段最终结论以独立复核为准，"
-        "不将本准备批次视作正式实验通过。",
+        "### H2 · RETRACT 负交互、D→C 变化与旧值残留",
+        "",
+        "| 子集 | n_cases | 交互负/正/零 | 负交互超τKL/正交互超τKL | D→C KL 改善/恶化/未超参考 | 对转错/错转对（全体） | 对转错/错转对（A正确） | 旧值命中分母 | 旧值率 A/B/C/D | 额外残留 pp B/C/D | D→C 旧值 hit→miss / miss→hit |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for key, sub in (
+        ("retract", h2["retract"]),
+        ("clean", h2["clean"]),
+        ("coupled", h2["coupled"]),
+    ):
+        inter = sub.get("interaction", {})
+        kl = sub.get("d2c_kl", {})
+        fa = sub.get("d2c_answer_flips_all", {})
+        faok = sub.get("d2c_answer_flips_a_correct", {})
+        stale = sub.get("stale", {})
+        tr = stale.get("d2c_transitions_all", {})
+        rates = stale.get("rates", {})
+        extra = stale.get("extra_residue", {})
+        lines.append(
+            f"| {key} | {sub.get('n_cases', 0)} | "
+            f"{inter.get('raw_negative', S.NA)}/{inter.get('raw_positive', S.NA)}/{inter.get('raw_zero', S.NA)} | "
+            f"{inter.get('negative_over_tau', S.NA)}/{inter.get('positive_over_tau', S.NA)} | "
+            f"{kl.get('improved', S.NA)}/{kl.get('worsened', S.NA)}/{kl.get('not_exceeded', S.NA)} | "
+            f"{fa.get('right_to_wrong', S.NA)}/{fa.get('wrong_to_right', S.NA)} | "
+            f"{faok.get('right_to_wrong', S.NA)}/{faok.get('wrong_to_right', S.NA)} | "
+            f"{stale.get('denominator', 0)} | "
+            f"{'/'.join(fmt(rates.get(g, S.NA)) for g in ('A','B','C','D'))} | "
+            f"{'/'.join(fmt(extra.get(g, {}).get('diff_percentage_points', S.NA)) for g in ('B','C','D'))} | "
+            f"{tr.get('hit_to_miss', S.NA)}/{tr.get('miss_to_hit', S.NA)} |"
+        )
+    ev = h2["evict_comparison"]
+    lines += [
+        "",
+        f"- EVICT 方向对照: n_cases={ev['n_cases']}，负交互超τKL={ev['negative_interaction']}，"
+        f"原始负/正交互={ev['negative_interaction_raw']}/{ev['positive_interaction_raw']}，"
+        f"D→C KL 改善/恶化/未超参考={ev['d2c_kl_improved']}/{ev['d2c_kl_worsened']}/{ev['d2c_kl_not_exceeded']}",
+        "- 负交互口径说明: 负交互仅表示联合增量小于单通道增量之和，不能直接解释为模型内部发生因果抵消。",
+        f"  - RETRACT 负交互 case_id: {', '.join(h2['retract'].get('interaction', {}).get('negative_case_ids', [])) or '无'}",
+        f"  - RETRACT D→C KL 恶化 case_id: {', '.join(h2['retract'].get('d2c_kl', {}).get('worsened_case_ids', [])) or '无'}",
+        f"  - RETRACT D→C 对转错 case_id: {', '.join(h2['retract'].get('d2c_answer_flips_all', {}).get('right_to_wrong_case_ids', [])) or '无'}",
+        "",
+        "### H3 · 答案/证据分层（探索性）",
+        "",
+        "| 字段 | 分组 | n_tasks | n_cases | A 答对 | 覆盖率 | 保持率 B/C/D | KL 中位 B/C/D | 额外残留 pp B/C/D | 样本不足 | case_id |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for field, buckets in hyp["h3_strata"]["fields"].items():
+        for key in sorted(buckets):
+            m = buckets[key]
+            if m.get("n_cases", 0) == 0:
+                lines.append(f"| {field} | {key} | 0 | 0 | 0 | NA | NA/NA/NA | NA/NA/NA | NA/NA/NA | true |  |")
+                continue
+            keep = "/".join(fmt(m[f"keep_{g}"]) for g in ("B", "C", "D"))
+            meds = "/".join(fmt(m[f"kl_{g}_median"]) for g in ("B", "C", "D"))
+            extra = "/".join(fmt(m[f"extra_stale_{g}_pp"]) for g in ("B", "C", "D"))
+            lines.append(
+                f"| {field} | {key} | {m['n_tasks']} | {m['n_cases']} | {m['a_correct']} | {fmt(m['coverage'])} | "
+                f"{keep} | {meds} | {extra} | {str(bool(m.get('insufficient'))).lower()} | "
+                f"{', '.join(m.get('case_ids', []))} |"
+            )
+    lines += [
+        "",
+        "### 共同分层覆盖（(delta_bucket, d_bucket, position_bucket)）",
+        "",
+        "| delta | d | position | 覆盖语义 | 共同覆盖 | 可做语义归因 | 明细 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for entry in hyp.get("common_strata", []):
+        detail = []
+        for kind in entry["kinds_present"]:
+            gm = entry["groups"][kind]
+            detail.append(
+                f"{kind}: n_cases={gm.get('n_cases')}, n_tasks={gm.get('n_tasks')}, "
+                f"a_correct={gm.get('a_correct')}, kl_D_median={fmt(gm.get('kl_D_median'))}, "
+                f"case_ids={','.join(gm.get('case_ids', []))}"
+            )
+        lines.append(
+            f"| {entry['delta_bucket']} | {entry['d_bucket']} | {entry['position_bucket']} | "
+            f"{'/'.join(entry['kinds_present'])} | {str(entry['has_both_semantics']).lower()} | "
+            f"{str(entry['allow_semantic_attribution']).lower()} | {'; '.join(detail)} |"
+        )
+    if not hyp.get("common_strata"):
+        lines.append("| - | - | - | - | false | false | 无样本 |")
+    lines += [
+        "",
+        "- 说明: 本节目录由 evaluate 命令自动写出，计数与 c/metrics.csv 一致；缺少共同覆盖的组合只描述、禁止语义效果归因。"
+        "两项加性 KL 不参与 D0 门禁；C 阶段最终结论以独立复核为准，不将本准备批次视作正式实验通过。",
     ]
     U.update_report_section(run, "C", "\n".join(lines))
 
@@ -2817,6 +3426,7 @@ def _recompute_metrics_from_csv(
                 "stale",
                 "evidence",
                 "position",
+                "common_coverage",
             ):
                 continue
             value = row[key]
@@ -2856,6 +3466,174 @@ def _metrics_match(
     return mismatches
 
 
+def _validate_frozen_structure(
+    explore: Sequence[Mapping[str, Any]],
+    holdout: Sequence[Mapping[str, Any]],
+    manifest: Mapping[str, Any],
+    precheck: Mapping[str, Any],
+    tau_kl: float,
+    max_new_tokens: int,
+) -> Dict[str, Any]:
+    """独立核对冻结规模、类别、确定性划分与预检配置，不信任 manifest 自报 expected。"""
+    # 配置一致性
+    if max_new_tokens != DEFAULT_MAX_NEW_TOKENS:
+        raise TracesInvalidError(
+            f"invalid: 正式评估固定最多生成 {DEFAULT_MAX_NEW_TOKENS} 个新 Token，"
+            f"拒绝 max_new_tokens={max_new_tokens}"
+        )
+    seed = manifest.get("seed")
+    if seed != precheck.get("seed"):
+        raise TracesInvalidError(
+            f"invalid: manifest seed={seed} 与 precheck seed={precheck.get('seed')} 不一致"
+        )
+    suffix = manifest.get("template", {}).get("prompt_suffix")
+    if suffix != precheck.get("format_calibration", {}).get("frozen_suffix"):
+        raise TracesInvalidError("invalid: manifest 提示后缀与 precheck 不一致")
+    if suffix not in (PROMPT_SUFFIX_V1, PROMPT_SUFFIX_V2):
+        raise TracesInvalidError(f"invalid: 未识别的冻结提示后缀：{suffix!r}")
+    fc = manifest.get("frozen_config") or {}
+    lb = precheck.get("length_budget") or {}
+    try:
+        fc_ok = (
+            int(fc.get("max_new_tokens")) == DEFAULT_MAX_NEW_TOKENS
+            and int(fc.get("cap_total")) == CAP_TOTAL
+            and int(fc.get("cap_total")) == int(lb.get("cap_total"))
+            and int(fc.get("question_margin")) == QUESTION_MARGIN
+            and int(fc.get("generation_reserve")) == GENERATION_RESERVE
+            and int(fc.get("candidate_margin")) == CANDIDATE_MARGIN
+            and fc.get("prompt_suffix") == suffix
+            and abs(float(fc.get("tau_kl_reference")) - tau_kl) <= 1e-15
+        )
+    except (TypeError, ValueError):
+        fc_ok = False
+    if not fc_ok:
+        raise TracesInvalidError(f"invalid: manifest frozen_config 与预检/实现不一致：{fc}")
+    if abs(float(manifest.get("tau_kl_reference", -1)) - tau_kl) > 1e-15:
+        raise TracesInvalidError("invalid: 冻结的 τKL 参考与同轮 B1 noise.json 不一致")
+
+    # 样本唯一性与防泄漏
+    e_ids = [c["task_id"] for c in explore]
+    h_ids = [c["task_id"] for c in holdout]
+    e_cids = [c["case_id"] for c in explore]
+    h_cids = [c["case_id"] for c in holdout]
+    if len(set(e_cids)) != len(e_cids) or len(set(h_cids)) != len(h_cids):
+        raise TracesInvalidError("invalid: 冻结文件存在重复 case_id")
+    if set(e_cids) & set(h_cids):
+        raise TracesInvalidError("invalid: explore 与 holdout case_id 交叉")
+    if set(e_ids) & set(h_ids):
+        raise TracesInvalidError(f"invalid: explore 与 holdout 任务交叉：{sorted(set(e_ids) & set(h_ids))}")
+    if len(set(e_ids)) != len(e_ids) or len(set(h_ids)) != len(h_ids):
+        raise TracesInvalidError("invalid: 冻结文件存在重复 task_id")
+    if any(c.get("split") != "explore" for c in explore):
+        raise TracesInvalidError("invalid: explore.jsonl 中存在 split 不为 explore 的样本")
+    if any(c.get("split") != "holdout" for c in holdout):
+        raise TracesInvalidError("invalid: holdout.jsonl 中存在 split 不为 holdout 的样本")
+    all_cases = list(explore) + list(holdout)
+    n_total = len(all_cases)
+    if n_total < MIN_VALID_TASKS:
+        raise TracesInvalidError(f"invalid: 冻结有效任务数 {n_total} < {MIN_VALID_TASKS}")
+    if n_total > MAX_VALID_TASKS:
+        raise TracesInvalidError(f"invalid: 冻结有效任务数 {n_total} > {MAX_VALID_TASKS}")
+    quads = set()
+    for c in all_cases:
+        quad = tuple(tuple(c[k]) for k in ("prefix_ids", "removed_ids", "suffix_ids", "query_ids"))
+        if quad in quads:
+            raise TracesInvalidError(f"invalid: 冻结文件存在重复 Token 四元组：{c['case_id']}")
+        quads.add(quad)
+    by_class: Dict[str, List[Dict[str, Any]]] = {cls: [] for cls in CLASS_KEYS}
+    for c in all_cases:
+        cls = f"{c.get('kind')}/{c.get('subtype')}"
+        if cls not in by_class:
+            raise TracesInvalidError(f"invalid: 未知样本类别 {cls}: {c.get('case_id')}")
+        by_class[cls].append(c)
+    missing = [cls for cls in CLASS_KEYS if not by_class[cls]]
+    if missing:
+        raise TracesInvalidError(f"invalid: 冻结样本缺少类别 {missing}")
+    for cls in CLASS_KEYS:
+        if len(by_class[cls]) < 2:
+            raise TracesInvalidError(f"invalid: 类别 {cls} 样本不足以划分探索/留出")
+    counts = {cls: len(by_class[cls]) for cls in CLASS_KEYS}
+    is_default = n_total == DEFAULT_TOTAL_TASKS and all(
+        counts[cls] == DEFAULT_TASKS_PER_CLASS for cls in CLASS_KEYS
+    )
+    if n_total == DEFAULT_TOTAL_TASKS and not is_default:
+        raise TracesInvalidError(f"invalid: 默认 30 条冻结规模必须为 10/10/10，实际 {counts}")
+    actual_explore_by = {cls: 0 for cls in CLASS_KEYS}
+    actual_holdout_by = {cls: 0 for cls in CLASS_KEYS}
+    for c in explore:
+        actual_explore_by[f"{c.get('kind')}/{c.get('subtype')}"] += 1
+    for c in holdout:
+        actual_holdout_by[f"{c.get('kind')}/{c.get('subtype')}"] += 1
+    # 按冻结 seed 的哈希顺序重算各类型拆分，核对实际集合与确定性规则一致
+    for cls in CLASS_KEYS:
+        n = counts[cls]
+        n_holdout = 2 if is_default else max(
+            1, min(n - 1, int(math.ceil(n * HOLDOUT_FRACTION_NUM / HOLDOUT_FRACTION_DEN)))
+        )
+        if actual_holdout_by[cls] != n_holdout or actual_explore_by[cls] != n - n_holdout:
+            raise TracesInvalidError(
+                f"invalid: 类别 {cls} 划分数量不符：n={n}, holdout={actual_holdout_by[cls]}, "
+                f"期望 holdout={n_holdout}"
+            )
+        ordered = sorted(
+            by_class[cls],
+            key=lambda c: (hash_order_key(int(seed), c["task_id"]), c["case_id"]),
+        )
+        expected_holdout = {c["case_id"] for c in ordered[n - n_holdout :]}
+        expected_explore = {c["case_id"] for c in ordered[: n - n_holdout]}
+        if {c["case_id"] for c in holdout if f"{c.get('kind')}/{c.get('subtype')}" == cls} != expected_holdout:
+            raise TracesInvalidError(f"invalid: 类别 {cls} 的 holdout 集合不符合确定性哈希划分")
+        if {c["case_id"] for c in explore if f"{c.get('kind')}/{c.get('subtype')}" == cls} != expected_explore:
+            raise TracesInvalidError(f"invalid: 类别 {cls} 的 explore 集合不符合确定性哈希划分")
+    # manifest 计数/expected 必须与实际重算一致（不能仅信 manifest 自报值）
+    mcounts = manifest.get("counts", {})
+    if (
+        int(mcounts.get("valid", -1)) != n_total
+        or int(mcounts.get("explore", -1)) != len(explore)
+        or int(mcounts.get("holdout", -1)) != len(holdout)
+    ):
+        raise TracesInvalidError("invalid: manifest counts 与实际冻结样本数不一致")
+    for cls in CLASS_KEYS:
+        rec = (mcounts.get("by_class") or {}).get(cls, {})
+        if (
+            int(rec.get("n", -1)) != counts[cls]
+            or int(rec.get("explore", -1)) != actual_explore_by[cls]
+            or int(rec.get("holdout", -1)) != actual_holdout_by[cls]
+        ):
+            raise TracesInvalidError(f"invalid: manifest by_class 计数与冻结样本不一致：{cls}")
+    expected = manifest.get("expected", {})
+    if (
+        int(expected.get("explore_cases", -1)) != len(explore)
+        or int(expected.get("explore_group_records", -1)) != 4 * len(explore)
+        or int(expected.get("explore_paired_rows", -1)) != len(explore)
+        or int(expected.get("holdout_predictions", -1)) != 0
+    ):
+        raise TracesInvalidError("invalid: manifest expected 与实际冻结划分不一致")
+    if set(manifest.get("case_ids", {}).get("explore", [])) != set(e_cids):
+        raise TracesInvalidError("invalid: explore case_id 集合与 manifest 不一致")
+    if set(manifest.get("case_ids", {}).get("holdout", [])) != set(h_cids):
+        raise TracesInvalidError("invalid: holdout case_id 集合与 manifest 不一致")
+    if set(manifest.get("task_ids", {}).get("explore", [])) != set(e_ids):
+        raise TracesInvalidError("invalid: explore task_id 集合与 manifest 不一致")
+    if set(manifest.get("task_ids", {}).get("holdout", [])) != set(h_ids):
+        raise TracesInvalidError("invalid: holdout task_id 集合与 manifest 不一致")
+    mscale = manifest.get("scale", {})
+    if bool(mscale.get("default")) != is_default or bool(mscale.get("non_default", not is_default)) == is_default:
+        raise TracesInvalidError("invalid: manifest scale 标记与重算规模不一致")
+    if int(mscale.get("total_valid", -1)) != n_total:
+        raise TracesInvalidError("invalid: manifest scale.total_valid 与重算不一致")
+    return {
+        "n_total": n_total,
+        "explore": len(explore),
+        "holdout": len(holdout),
+        "by_class": counts,
+        "explore_by_class": actual_explore_by,
+        "holdout_by_class": actual_holdout_by,
+        "default": bool(is_default),
+        "max_new_tokens": max_new_tokens,
+    }
+
+
 def run_evaluate(
     run_dir: str,
     research_root: str,
@@ -2867,11 +3645,14 @@ def run_evaluate(
 ) -> int:
     """在 explore 上执行四组完整答案生成与评分，输出 groups/paired/metrics/status。"""
     if split != "explore":
-        raise TracesError(
-            f"只允许在 explore 上运行与选型；拒绝预测 split={split!r}（holdout 随清单交给 R1）"
+        raise TracesInvalidError(
+            f"invalid: 只允许在 explore 上运行与选型；拒绝预测 split={split!r}（holdout 随清单交给 R1）"
         )
-    if max_new_tokens < 1 or max_new_tokens > DEFAULT_MAX_NEW_TOKENS:
-        raise TracesError(f"max_new_tokens 须在 1..{DEFAULT_MAX_NEW_TOKENS}：{max_new_tokens}")
+    if max_new_tokens != DEFAULT_MAX_NEW_TOKENS:
+        raise TracesInvalidError(
+            f"invalid: 正式评估固定最多生成 {DEFAULT_MAX_NEW_TOKENS} 个新 Token，"
+            f"拒绝 max_new_tokens={max_new_tokens}"
+        )
     run = Path(run_dir).resolve()
     root = Path(research_root).resolve()
     c_dir = run / "c"
@@ -2891,7 +3672,8 @@ def run_evaluate(
 
     manifest = U.read_json(c_dir / "manifest.json")
     if manifest.get("run_id") != run.name:
-        raise TracesError("c/manifest.json 的 run_id 与当前运行不一致")
+        raise TracesInvalidError("invalid: c/manifest.json 的 run_id 与当前运行不一致")
+    precheck = U.read_json(c_dir / "precheck.json")
     # 输入与脚本哈希校验（后续任何不符均拒绝执行）
     for key, rel in (
         ("precheck", "precheck.json"),
@@ -2903,46 +3685,33 @@ def run_evaluate(
         rec = manifest.get("hashes", {}).get(key, {})
         expected = rec.get("sha256")
         if not expected:
-            raise TracesError(f"manifest 缺少 {key} 哈希")
+            raise TracesInvalidError(f"invalid: manifest 缺少 {key} 哈希")
         actual = file_sha(c_dir / rel)
         if actual != expected:
-            raise TracesError(f"c/{rel} 与冻结哈希不一致：当前 {actual} != 记录 {expected}")
+            raise TracesInvalidError(
+                f"invalid: c/{rel} 与冻结哈希不一致：当前 {actual} != 记录 {expected}"
+            )
+    hyp_text_now = (c_dir / "hypotheses.md").read_text(encoding="utf-8")
+    if manifest.get("hashes", {}).get("hypotheses_text_sha256") != sha256_text(hyp_text_now):
+        raise TracesInvalidError("invalid: c/hypotheses.md 文本哈希与冻结记录不一致")
     check_script_hashes(root, manifest.get("source_sha256", {}), "evaluate")
     dataset = manifest.get("dataset", {})
     ds_path = dataset.get("resolved_path") or dataset.get("path")
     if not ds_path or not Path(ds_path).exists():
-        raise TracesError(f"冻结数据集不存在：{ds_path}")
+        raise TracesInvalidError(f"invalid: 冻结数据集不存在：{ds_path}")
     if file_sha(ds_path) != dataset.get("sha256"):
-        raise TracesError("冻结数据集哈希已变化")
+        raise TracesInvalidError("invalid: 冻结数据集哈希已变化")
     if dataset.get("sha256") != DATASET_SHA256:
-        raise TracesError("冻结数据集不是指定固定版本")
-    if float(manifest.get("tau_kl_reference", -1)) != tau_kl:
-        raise TracesError("冻结的 τKL 参考与同轮 B1 noise.json 不一致")
+        raise TracesInvalidError("invalid: 冻结数据集不是指定固定版本")
 
-    # 划分防泄漏校验
+    # 独立重算冻结规模、类别、确定性划分与配置一致性
     explore = _read_case_rows(c_dir / "explore.jsonl")
     holdout = _read_case_rows(c_dir / "holdout.jsonl")
-    e_ids = [c["task_id"] for c in explore]
-    h_ids = [c["task_id"] for c in holdout]
-    if set(e_ids) & set(h_ids):
-        raise TracesError(f"explore 与 holdout 任务交叉：{sorted(set(e_ids) & set(h_ids))}")
+    frozen_scale = _validate_frozen_structure(
+        explore, holdout, manifest, precheck, tau_kl, max_new_tokens
+    )
     e_cids = [c["case_id"] for c in explore]
     h_cids = [c["case_id"] for c in holdout]
-    if set(e_cids) & set(h_cids):
-        raise TracesError("explore 与 holdout case_id 交叉")
-    if any(c.get("split") != "explore" for c in explore):
-        raise TracesError("explore.jsonl 中存在 split 不为 explore 的样本")
-    if any(c.get("split") != "holdout" for c in holdout):
-        raise TracesError("holdout.jsonl 中存在 split 不为 holdout 的样本")
-    expected_counts = manifest.get("expected", {})
-    if len(explore) != int(expected_counts.get("explore_cases", len(explore))):
-        raise TracesError("explore 样本数与 manifest 不一致")
-    if len(explore) != len(set(e_cids)) or len(holdout) != len(set(h_cids)):
-        raise TracesError("冻结文件存在重复 case_id")
-    if set(manifest.get("case_ids", {}).get("explore", [])) != set(e_cids):
-        raise TracesError("explore case_id 集合与 manifest 不一致")
-    if set(manifest.get("case_ids", {}).get("holdout", [])) != set(h_cids):
-        raise TracesError("holdout case_id 集合与 manifest 不一致")
 
     # 模型执行
     tokenizer = tok
@@ -2972,9 +3741,20 @@ def run_evaluate(
     t_start = time.perf_counter()
     group_rows: List[Dict[str, Any]] = []
     paired_rows: List[Dict[str, Any]] = []
+    diagnostic_corrections: List[Dict[str, Any]] = []
     for case in explore:
         outcome = runner(case)
         _validate_outcome(case, outcome)
+        corrections = outcome.get("diagnostic_corrections") or []
+        if corrections:
+            if not isinstance(corrections, list):
+                raise TracesInvalidError(f"invalid: {case['case_id']} diagnostic_corrections 不是列表")
+            for rec in corrections:
+                if not isinstance(rec, dict) or not math.isfinite(float(rec.get("final", float("nan")))):
+                    raise TracesInvalidError(f"invalid: {case['case_id']} 诊断修正记录不合法")
+            diagnostic_corrections.append(
+                {"case_id": case["case_id"], "corrections": list(corrections)}
+            )
         grows, prow = _manifest_case_row(case, outcome, tau_kl)
         group_rows.extend(grows)
         paired_rows.append(prow)
@@ -3031,6 +3811,9 @@ def run_evaluate(
         "created_utc": _utc_now(),
         "tau_kl_frozen": tau_kl,
         "tau_kl_note": "旧 τKL 仅作旧 KL 指标描述性参考，不用于加性诊断显著性判定，也不参与 D0 票数。",
+        "max_new_tokens": max_new_tokens,
+        "frozen_scale_validation": frozen_scale,
+        "diagnostic_corrections": diagnostic_corrections,
         "counts": {
             "explore_cases": len(explore),
             "group_records": len(group_rows),
