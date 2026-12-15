@@ -4,6 +4,7 @@
     check     A 阶段验收（带 KV 自检、快照隔离、计时与预算）
     matrix    B 阶段矩阵实验（smoke / full）
     distance  B3 五档距离扫描与逐层逐头偏差
+    traces    C 阶段真实轨迹（selfcheck / candidates / freeze / evaluate）
 """
 from __future__ import annotations
 
@@ -34,6 +35,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--distances", type=int, nargs="+", default=[0, 64, 256, 1024, 4096]
     )
     p_distance.add_argument("--seed", type=int, default=42)
+
+    p_traces = sub.add_parser("traces", help="C 阶段真实轨迹：预检、抽取、冻结、评分")
+    traces_sub = p_traces.add_subparsers(dest="traces_action", required=True)
+    p_sc = traces_sub.add_parser("selfcheck", help="真实模型交叉自检（B1 首步与完整生成路径对照）")
+    p_sc.add_argument("--run", required=True, help="$RUN 运行目录")
+    p_sc.add_argument("--seed", type=int, default=42)
+    p_sc.add_argument("--max-new-tokens", type=int, default=32)
+
+    p_cand = traces_sub.add_parser("candidates", help="C1：预检格式/长度并按哈希顺序抽取候选")
+    p_cand.add_argument("--run", required=True, help="$RUN 运行目录")
+    p_cand.add_argument("--input", required=True, help="固定版本 parquet 路径")
+    p_cand.add_argument("--seed", type=int, default=42)
+    p_cand.add_argument("--tasks", type=int, default=100, help="抽取的不同任务数量")
+
+    p_freeze = traces_sub.add_parser("freeze", help="C2：校验标注、哈希并冻结探索/留出样本")
+    p_freeze.add_argument("--run", required=True, help="$RUN 运行目录")
+    p_freeze.add_argument("--labels", required=True, help="人工标注 labels.jsonl 路径")
+    p_freeze.add_argument("--seed", type=int, default=42)
+
+    p_eval = traces_sub.add_parser("evaluate", help="C3：在 explore 上运行四组生成并评分汇总")
+    p_eval.add_argument("--run", required=True, help="$RUN 运行目录")
+    p_eval.add_argument("--split", choices=("explore", "holdout"), default="explore")
+    p_eval.add_argument("--max-new-tokens", type=int, default=32)
     return ap
 
 
@@ -60,6 +84,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             distances=args.distances,
             seed=args.seed,
         )
+    if args.command == "traces":
+        from . import traces
+
+        if args.traces_action == "selfcheck":
+            from . import generate
+
+            return generate.run_selfcheck(
+                args.run, str(root), seed=args.seed, max_new_tokens=args.max_new_tokens
+            )
+        if args.traces_action == "candidates":
+            return traces.run_candidates(
+                args.run, str(root), input_path=args.input, seed=args.seed, tasks=args.tasks
+            )
+        if args.traces_action == "freeze":
+            return traces.run_freeze(
+                args.run, str(root), labels_path=args.labels, seed=args.seed
+            )
+        if args.traces_action == "evaluate":
+            return traces.run_evaluate(
+                args.run,
+                str(root),
+                split=args.split,
+                max_new_tokens=args.max_new_tokens,
+            )
+        raise SystemExit(f"未知 traces 子命令：{args.traces_action}")
     raise SystemExit(f"未知命令：{args.command}")
 
 
