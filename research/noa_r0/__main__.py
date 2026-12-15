@@ -5,6 +5,7 @@
     matrix    B 阶段矩阵实验（smoke / full）
     distance  B3 五档距离扫描与逐层逐头偏差
     traces    C 阶段真实轨迹（selfcheck / candidates / freeze / evaluate）
+    repair    D 阶段修复候选筛选（D0 select）
 """
 from __future__ import annotations
 
@@ -58,6 +59,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--run", required=True, help="$RUN 运行目录")
     p_eval.add_argument("--split", choices=("explore", "holdout"), default="explore")
     p_eval.add_argument("--max-new-tokens", type=int, default=32)
+
+    p_repair = sub.add_parser("repair", help="D 阶段修复候选筛选与原型")
+    repair_sub = p_repair.add_subparsers(dest="repair_action", required=True)
+    p_sel = repair_sub.add_parser("select", help="D0：离线筛选窗口/层头候选并写出决策")
+    p_sel.add_argument("--run", required=True, help="$RUN 运行目录")
+    p_sel.add_argument("--seed", type=int, default=42)
     return ap
 
 
@@ -109,6 +116,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_new_tokens=args.max_new_tokens,
             )
         raise SystemExit(f"未知 traces 子命令：{args.traces_action}")
+    if args.command == "repair":
+        from . import repair
+
+        if args.repair_action == "select":
+            return repair.run_select(args.run, str(root), seed=args.seed)
+        raise SystemExit(f"未知 repair 子命令：{args.repair_action}")
     raise SystemExit(f"未知命令：{args.command}")
 
 
