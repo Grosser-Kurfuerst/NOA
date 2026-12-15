@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -1101,6 +1102,23 @@ class TestStageHandoffIntegrity(unittest.TestCase):
             b1_noise = Bm.validate_b1(r, self.root, p)
             self.assertEqual(Bm.validate_b2(r, self.root, p, b1_noise)["counts"]["actual_cases"], 360)
 
+    def test_distance_requires_full_design_before_model_load(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(R, "load", side_effect=StopIteration) as load:
+            run = self._fixture(tmp)
+            full = [0, 64, 256, 1024, 4096]
+            for n, ds in (
+                (1, [0]), (9, full), (10, full[:-1]),
+                (10, [0, 64, 256, 1024, 2048]), (10, [0, 64, 256, 1024, 1024]),
+            ):
+                with self.subTest(per_kind=n, distances=ds), self.assertRaises(Bm.PreflightError):
+                    Bm.run_distance(str(run), str(self.root), per_kind=n, distances=ds)
+            load.assert_not_called()
+            self.assertFalse((run / "b/distance").exists())
+            # 完整配置应通过所有前置校验，在模型加载处截停。
+            with self.assertRaises(StopIteration):
+                Bm.run_distance(str(run), str(self.root), per_kind=10, distances=full)
+            load.assert_called_once()
+
     def test_batch_runners_refuse_existing_without_touching_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp) / "run-existing"
@@ -1175,7 +1193,7 @@ class TestBatchLogic(unittest.TestCase):
             Bm._validate_matrix_rows(bad, groups, paired, window)
 
     def test_distance_row_validator(self):
-        per_kind, distances = 2, (0, 64)
+        per_kind, distances = 10, (0, 64, 256, 1024, 4096)
         cases, groups, paired, states = [], [], [], []
         for kind in ("EVICT", "RETRACT"):
             for d in distances:
@@ -1199,16 +1217,24 @@ class TestBatchLogic(unittest.TestCase):
                                 {"case_id": cid, "channel": "gdn", "layer": layer, "head": head}
                             )
                         states.append({"case_id": cid, "channel": "conv", "layer": layer, "head": -1})
-        n = Bm._validate_distance_rows(cases, groups, paired, states, per_kind, distances)
-        self.assertEqual(n, 8)
+        n = Bm._validate_distance_rows(cases, groups, paired, states)
+        self.assertEqual((n, len(groups), len(states)), (100, 400, 79200))
         with self.assertRaises(RuntimeError):
-            Bm._validate_distance_rows(cases, groups[:-1], paired, states, per_kind, distances)
+            Bm._validate_distance_rows(cases, groups[:-1], paired, states)
         with self.assertRaises(RuntimeError):
-            Bm._validate_distance_rows(cases, groups, paired, states[:-1], per_kind, distances)
+            Bm._validate_distance_rows(cases, groups, paired, states[:-1])
         with self.assertRaises(RuntimeError):
-            Bm._validate_distance_rows(cases, groups, paired, states + [states[0]], per_kind, distances)
+            Bm._validate_distance_rows(cases, groups, paired, states + [states[0]])
         with self.assertRaises(RuntimeError):
-            Bm._validate_distance_rows(cases, groups, paired, states, per_kind, (0, 64, 256))
+            Bm._validate_distance_rows(cases[:2], groups[:8], paired[:2], states[:1584])
+        # 保持总行数，替换完整一档或其中一个任务，不能冒充正式扫描。
+        wrong_distance = [dict(c, d=2048) if c["d"] == 4096 else c for c in cases]
+        wrong_task = [dict(cases[0], task_id="t10"), *cases[1:]]
+        for bad in (wrong_distance, wrong_task):
+            with self.assertRaisesRegex(RuntimeError, "正式组合"):
+                Bm._validate_distance_rows(bad, groups, paired, states)
+        with self.assertRaises(RuntimeError):
+            Bm._validate_distance_rows(cases, [dict(groups[0], group="E"), *groups[1:]], paired, states)
 
     @staticmethod
     def _paired_row(case_id, kind, kl_b, kl_c, kl_d, task="t00", delta=64, pos="front", d=896):

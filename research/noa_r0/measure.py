@@ -1788,29 +1788,29 @@ def _validate_distance_rows(
     group_rows: Sequence[Dict[str, Any]],
     paired_rows: Sequence[Dict[str, Any]],
     state_rows: Sequence[Dict[str, Any]],
-    per_kind: int,
-    distances: Sequence[int],
     *,
     raise_error: type = RuntimeError,
 ) -> int:
-    """距离批次完整性校验：每语义每距离 per_kind 例、四组、配对与 24×(32+1) 状态行。"""
-    n_expected = per_kind * len(Bcases.MATRIX_KINDS) * len(distances)
+    """独立于命令行参数，核对正式 B3 的任务、语义和距离组合。"""
+    expected = {
+        (kind, d, f"t{i:02d}")
+        for kind in Bcases.MATRIX_KINDS
+        for d in Bcases.DISTANCE_DS
+        for i in range(Bcases.DISTANCE_TASKS)
+    }
+    n_expected = len(expected)
     case_ids = [c.get("case_id") for c in cases]
     if len(cases) != n_expected or len(set(case_ids)) != n_expected:
         raise raise_error(f"距离样本须为 {n_expected} 个唯一 case_id，实际 {len(cases)}")
-    buckets: Dict[Tuple[Any, Any], List[Dict[str, Any]]] = {}
     for case in cases:
         if case.get("source", {}).get("evidence") != "prefix":
             raise raise_error(f"{case.get('case_id')}: 距离样本 evidence 不是 prefix")
-        buckets.setdefault((case.get("kind"), case.get("d")), []).append(case)
-    if len(buckets) != len(Bcases.MATRIX_KINDS) * len(distances):
-        raise raise_error(f"距离样本 (语义,距离) 组合数不符：{len(buckets)}")
-    for key, items in buckets.items():
-        if len(items) != per_kind or len({c.get("task_id") for c in items}) != per_kind:
-            raise raise_error(f"距离样本 {key} 须包含 {per_kind} 个不同任务，实际 {len(items)}")
-    gkeys = [(r.get("case_id"), r.get("group")) for r in group_rows]
-    if len(group_rows) != 4 * n_expected or len(set(gkeys)) != 4 * n_expected:
-        raise raise_error(f"距离四组记录须为 {4 * n_expected} 条唯一记录，实际 {len(group_rows)}")
+    actual = {(c.get("kind"), c.get("d"), c.get("task_id")) for c in cases}
+    if actual != expected:
+        raise raise_error(f"B3 距离样本缺少正式组合（语义、距离、任务）：{sorted(expected - actual)[:3]}")
+    gkeys = {(r.get("case_id"), r.get("group")) for r in group_rows}
+    if len(group_rows) != 4 * n_expected or gkeys != {(cid, g) for cid in case_ids for g in GROUPS}:
+        raise raise_error(f"距离四组记录须为每例各一条 A/B/C/D，实际 {len(group_rows)} 条")
     pids = [r.get("case_id") for r in paired_rows]
     if len(paired_rows) != n_expected or len(set(pids)) != n_expected or set(pids) != set(case_ids):
         raise raise_error(f"距离配对记录须为 {n_expected} 条且与 case_id 一致，实际 {len(paired_rows)}")
@@ -2216,10 +2216,15 @@ def run_matrix_full(run_dir: str, research_root: str, seed: int = 42) -> int:
 def run_distance(
     run_dir: str,
     research_root: str,
-    per_kind: int = 10,
+    per_kind: int = Bcases.DISTANCE_TASKS,
     distances: Sequence[int] = Bcases.DISTANCE_DS,
     seed: int = 42,
 ) -> int:
+    if per_kind != Bcases.DISTANCE_TASKS or tuple(sorted(distances)) != Bcases.DISTANCE_DS:
+        raise PreflightError(
+            f"正式 B3 要求每类 {Bcases.DISTANCE_TASKS} 个任务，距离 {Bcases.DISTANCE_DS} 各一次，"
+            f"实际 per_kind={per_kind}, distances={list(distances)}"
+        )
     run = Path(run_dir).resolve()
     root = Path(research_root).resolve()
     dist_dir = run / "b" / "distance"
@@ -2304,9 +2309,7 @@ def run_distance(
             torch.cuda.empty_cache()
     batch_seconds = time.perf_counter() - t_batch
 
-    n_cases_expected = _validate_distance_rows(
-        cases, group_rows, paired_rows, state_rows, per_kind, list(distances)
-    )
+    n_cases_expected = _validate_distance_rows(cases, group_rows, paired_rows, state_rows)
 
     extra_cols = [
         "cross_len_ab_kl",
