@@ -65,6 +65,19 @@ PY
 
 上面的 [ROCm wheel](https://download.pytorch.org/whl/rocm7.1/torch/) 是首试组合，尚未在指定容器验证。核对输出确为 8060S / gfx1151。设备不可访问、缺少目标架构内核或 BF16 运算失败时，保留错误和版本，先核对适配该 APU 的 ROCm 发行包。禁止悄悄退回 CPU 或伪造设备架构。**环境排障累计 2 小时仍无法得到可用组合时，记录阻塞并转 R1，由 yuuka 补做 2×2 和五档距离实验。** 不改宿主，也不自动租用云资源。
 
+**指定容器（gfx1151）实测环境兼容说明**　以下仅为当前 AI 容器的实测兼容处理，不是所有 ROCm 环境的通用要求，也不修改宿主系统：
+
+- **适用环境**：AMD Ryzen AI MAX+ 395 / Radeon 8060S（gfx1151）、宿主内核 7.0.14-28-pve 且安装 ROCm 10.1 的用户态（`/opt/rocm`），Python 3.12 + `torch==2.10.0+rocm7.1`（HIP 7.1.25424）。
+- **现象**：`import torch`、`torch.cuda.is_available()`、`mem_get_info()` 与 `torch.empty(..., device="cuda:0")` 正常，但首次实际 GPU 运算（如 `torch.zeros`、bf16 矩阵乘）在 wheel 自带的 `libhsa-runtime64.so`（ROCr 1.18 / ROCm 7.1）内段错误，内核日志可见 `segfault ... in libhsa-runtime64.so`。用宿主 ROCm 10.1 的 `hipcc` 编译最小 gfx1151 kernel（`hipMalloc` + launch + `hipDeviceSynchronize`）可正常执行，说明硬件与驱动本身可用，问题在于旧 ROCr 用户态与宿主驱动的兼容性。
+- **处理方式**：不改宿主、不降级或替换 torch 包，在远端虚拟环境 `.venv/bin/activate` 末尾追加一行，使本 venv 进程预加载宿主匹配的 ROCr 用户态：
+
+  ```bash
+  export LD_PRELOAD=/opt/rocm/lib/libhsa-runtime64.so.1
+  ```
+
+  该值随 `a/manifest.json` 的 `env.ld_preload` 记录，排障记录写入 `a/env_notes.txt`；重建 `.venv` 后需重新追加。
+- **验证方法**：激活 venv 后确认 `LD_PRELOAD` 已设置，再执行 A1 中的 HIP 与 bf16 矩阵乘断言；如可用，再补一个 `torch.nn.functional.conv1d` bf16 运算，并确认 `uv pip freeze` 仍为 `torch==2.10.0+rocm7.1`。A 阶段验收中的 `Qwen3_5ForCausalLM + Qwen3_5TextModel`、bf16 参数校验与 A4 自检均在该环境通过。若预加载仍不能运行，按上文保留错误并走 2 小时阻塞处置。
+
 ## A2　锁定依赖、模型和上游
 
 首次运行以下命令。复跑时进入项目目录，执行 `export PATH="$PWD/.tools:$PATH"` 和 `source .venv/bin/activate`，核对已有上游 HEAD 与模型版本。使用 [split-prefill 固定提交](https://github.com/kirillTerra/split-prefill/tree/22de30d112c43f132ace0f6ac756acc022bdd5a6) 的 MIT 代码，保留许可证，上游目录只读引用。
