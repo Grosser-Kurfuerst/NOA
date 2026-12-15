@@ -95,6 +95,7 @@ BASH
 | `cases.jsonl`、`status.json` | 样本、生成参数、输入及代码哈希、A 运行 ID、预期/实际计数、各自检及预算结果、pass/invalid/blocked。仅前一批 pass 才允许下一批。 |
 | `groups.jsonl` | 每例每组一行，含 case_id、group、首选 Token ID、与 A 的 Top-1 一致标记、KL、问题起始位置、耗时。A 的 KL=0 且 Top-1 一致。 |
 | `paired.csv` | 每例一行，含任务、语义、Δ、位置、d、A/B/C/D 误差、三项增量和交互效应。按任务保留结果，便于 R1 成对重采样。 |
+| `b/smoke/noise.json`、`b/smoke/noise-heads.csv`、`b/smoke/noise-heads-no-edit.csv` | 冻结的 `τKL` 与逐头 `τH`；逐头原始观测含来源、case_id、层、头、分子、分母与相对差（同文本分块 8 例 × 24×32 = 6,144 行，无编辑恢复逐例单独记录）。`noise.json` 记录原始文件的相对路径与 SHA-256，可离线复算全部 `τH`；NaN/Inf、缺头或结构异常必须失败。 |
 | `b/distance/states.csv` | 状态原始归约。每例 24×32 条 GDN 和 24 条 Conv，100 例合计 79,200 条状态记录。曲线表和热力图可按需从配对表和状态表生成。 |
 | `$RUN/report.md` 的 B 节 | 记录运行条件、计数、失败与反例、语义和距离差异、候选窗口或头、尚未证实的解释。列出可回放 case_id。 |
 
