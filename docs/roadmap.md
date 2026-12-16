@@ -1,6 +1,6 @@
 # NOA 总体技术路线与分阶段推进规划
 
-> **文档状态**　Phase 0 [协议契约](protocol.md)已冻结。[R0 的 A、B 阶段](r0/overview.md)已完成首轮验收。第一期先研究双通道误差与交互机制（C1），再据此验证低成本历史删除（C2）。在本仓库 `research/` 开发，AI 容器运行 R0，随后由 `yuuka` 在 R1（Phase 3A-0）复核量化与 MoE 模型。Phase 1 工程按需穿插，Phase 3B 仍须通过 Phase 3A 验收。
+> **文档状态 · 2026-12-16**　Phase 0 [协议契约](protocol.md)已冻结。[R0 的 A、B、C 和 D0](r0/results/README.md) 均已验收。窗口和层头候选未达门槛，跳过 D1–D3。接下来做[位置与行为对照](r0/supplement.md)，随后由 `yuuka` 在 R1（Phase 3A-0）复核量化与 MoE 模型。第一期先研究双通道误差与交互机制（C1），再据此验证低成本历史删除（C2）。Phase 1 工程按需穿插，Phase 3B 仍须通过 Phase 3A 验收。
 >
 > C3 自适应选择器为 P1 条件触发项。C4 编辑与快照联合规划和 `L2-B` 跨会话记忆注入（`INJECT`）留至 P2。复杂白名单遮罩与 SSD 持久化为可选工程支线。文中性能指标、状态映射与研究命题均待验证。
 
@@ -182,7 +182,7 @@ R0、R1 和 C1/C2 初期可以独立开展。需要真实工具调用和轨迹�
 
 | 阶段 | 所需能力 | 验证重点 |
 | --- | --- | --- |
-| R0 | 用 Python / Transformers 直接运行 4B BF16，无需 `yuuka` 或四区编译器 | 归因与距离扫描、真实轨迹和两项补充对照，按 D0 证据选做一个 L1 原型 |
+| R0 | 用 Python / Transformers 直接运行 4B BF16，无需 `yuuka` 或四区编译器 | 已完成归因、距离扫描、真实轨迹与 D0 裁决。本轮跳过 L1 原型，待做两项补充对照 |
 | R1 | 在 `yuuka` 纯 Go CPU 参考实现上回放关键样本，无需接入 `pi` | 在量化 4B 和 35B MoE 上复核误差趋势、失效条件和候选修复方法 |
 | C1 / C2 初期 | 用公开轨迹和受控样本标注块边界、生命周期与删除类型 | 定位误差集中的区域，比较直接复用、局部修复和精确重算 |
 | Phase 1a-1 | 接通 `pi → NOA → yuuka`，将系统规则与工作区规则分别编入 Zone 1、Zone 2 | 只修改工作区规则时，Zone 1 的 Token 与断点保持不变 |
@@ -253,7 +253,7 @@ noa/
 | 阶段 | 涉及仓库与范围 | 预估新增/改动规模（含测试） |
 | --- | --- | --- |
 | **Phase 0**（已完成） | `noa` 协议契约冻结与仓库骨架 | ~100–200 LOC（文档为主） |
-| **预研阶段 `R0`（P0）** | `research/` 复用 `split-prefill` 与 `SWE-rebench`，借鉴 `HyLaMAS` 自检。A/B 之后实施共用加性诊断、公开轨迹、D0 和两项补充对照 | **余下约 500–1,100 行 Python**，含测试，原型另计。R0 总预算 1–2 周，分项见[总体方案](r0/overview.md) |
+| **预研阶段 `R0`（P0）** | `research/` 复用 `split-prefill` 与 `SWE-rebench`，借鉴 `HyLaMAS` 自检。已验收到 D0，余下位置与行为对照 | 两项补充实验原估合计 1–2 天、150–350 行 Python（含测试），见[总体方案](r0/overview.md) |
 | **Phase 3A-0 / `R1`（P0 · 目标模型复核）** | `yuuka` 在 4B 量化与 35B MoE 上复核关键实验，筛选候选方法 | **约 300–800 LOC**（纯 Go，0 HIP，含补充对照复核，候选原型移植另计） |
 | **Phase 1（`E1` 工程支撑 · 按实验需求分批推进）** | `yuuka` 纯 Go（1a-1 工具协议/模板/状态机/最小 `tool_choice: "none"` + 1a-2 多断点缓存/同字节统计/快照事件日志）<br>`noa` 轻核（四区编译 + 薄 `pi` Extension + `ctx_read` + 研究级 `bench/`） | 合计 **2,500–4,500 LOC**（0 HIP；按实验需求分批落地，不阻塞核心算法研究） |
 | **Phase 1-ext（可选工程支线，不阻塞主线）** | `1-ext-mask`：非空 `allowed_tools` 字节级白名单遮罩 + 受限入口 Fail-Closed<br>`1-ext-persist`（原 1b）：Zone 1/2 热快照 SSD 持久化 | `1-ext-mask`: `yuuka` **450–750** + `noa` **250–450 LOC**<br>`1-ext-persist`: `yuuka` **500–900** + `noa` **50–150 LOC** |
@@ -276,13 +276,13 @@ noa/
 
 R0 在本地 `noa/research/` 开发，源码、测试、配置与 [R0 实施文档](r0/README.md) 同仓管理。由开发机单向同步到指定 AI 容器的 `~/noa-research/`，在容器内安装依赖、下载模型与数据、运行测试和实验。原始数据与运行产物留在容器，核验后的结论写回 `docs/r0/`。同步范围、运行版本和验收步骤见 [R0-A](r0/phase-a.md)。
 
-R0 用 PyTorch 和 Hugging Face Transformers 直接加载 Qwen3.5-4B BF16，无需启动 NOA 服务或 `yuuka`。用 1–2 周寻找可复现的误差规律，最多试做一个 L1 原型。随后在 `yuuka` 完成 R1 目标模型复核，再按结果推进 Phase 3A-1/3A-2 和 Phase 3B。
+R0 用 PyTorch 和 Hugging Face Transformers 直接加载 Qwen3.5-4B BF16，无需启动 NOA 服务或 `yuuka`。在 Radeon 8060S、seed 42 下，[受控撤销](r0/results/phase-b.md)有 21/180 例在恢复完整 KV 后首步 KL 恶化超过数值参考。[真实轨迹](r0/results/phase-c.md)的 16 例撤销中未复现这种恶化。精确重算答对 10 例，直接复用保住其中 8 例。两批的任务和证据位置不同，后续按样本复核。在 `yuuka` 完成 R1 后，再按结果推进 Phase 3A-1/3A-2 和 Phase 3B。
 
 - **第一阶段引入的开源项目与边界**（严格收敛，避免多线维护）：
   - **P0 直接复用**：[`kirillTerra/split-prefill`](https://github.com/kirillTerra/split-prefill)（MIT，复用 Qwen3.5-4B 缓存快照与交叉组合；注意上游 `uv.lock` 锁定的 `transformers==5.16.1` 已将状态字段改为字典与快照代码不兼容，优先试 `transformers==5.12.0` 或做小型适配，暂不装 `FLA`/`causal-conv1d`，且须补充“带完整 KV 的恢复一致性 + 同 KV 扰动循环状态可观测”两项自检）、[`nebius/SWE-rebench-openhands-trajectories`](https://huggingface.co/datasets/nebius/SWE-rebench-openhands-trajectories)（CC BY 4.0，6.7 万+ 完整工具轨迹，用于按 `instance_id` 划分构造真实上下文中的受控 `EVICT`/`RETRACT` 样本）；
   - **P1 局部借鉴**：[`aaron-sz/HyLaMAS`](https://github.com/aaron-sz/HyLaMAS)（Apache-2.0，借鉴微型随机模型 CPU 自检与状态操作）；
   - **明确推迟/不移植**：[`redai-studio/Nebula`](https://github.com/redai-studio/Nebula)（`HYPIC` 继任仓，CUDA-only，仅读源码与提取 PyTorch Reference，不移植 AMD）、`AKV`（仅借策略与操作历史表达）、`TraceLab` 与 `Sparse Prefix Caching`（后者无明确许可证，仅参考算法思路独立实现，不复制源码）。
-- **R0 实验顺序**（D0 留存决策，只有 L1 原型按证据选做）
+- **R0 实验顺序**（第 1–7 步已验收，第 8 步待执行）
   1. **`R0-0` 环境与兼容性验证**。在指定 AI 容器核验 ROCm、BF16、模型与缓存接口。环境排障累计 2 小时仍受阻，或机时超出预研预算，记录原因并转 R1 补做核心实验。
   2. **`R0-1`（论文最小复现）**：抽样复现 `split-prefill` 的 `verify` / `battery` / `stateswap` 并通过 NOA 补充的两项带 KV 自检。
   3. **`R0-2`（NOA 2×2 原创实验）**。按下文 Phase 3A-0 的 A/B/C/D 定义与变量控制，执行中间区间 KV 删除、后缀 Post-RoPE Key 位置修正与四组评测。**Δ-RoPE 须先通过原生 RoPE 参考自检**（对同一未旋转 Key 验证 $R(-\Delta)R(p)K \approx R(p-\Delta)K$，核对 Qwen3.5-4B 192 维非旋转维、Value 与空删除严格不变）。先跑 20 样本冒烟，再放量至 360 样本探索矩阵（EVICT/RETRACT × 64/256/1024 × 前/中/后）。当前答案依据放在后缀开头，按需抽样做窗口 KV 替换诊断。
@@ -290,8 +290,8 @@ R0 用 PyTorch 和 Hugging Face Transformers 直接加载 Qwen3.5-4B BF16，无�
      - 扫描将答案依据固定在前缀。$d=0$ 的同源快照分叉自检中，A 与 B、C 与 D 的输出应分别在数值容差内一致。正式五档统一整段预填充，单独标定不同输入长度引起的数值偏差。
      - 以每个距离自己的 A 组为基准，绘制 KV、循环状态和联合误差增量随距离的曲线，记录衰减、持续、放大或非单调变化。曲线反映前缀证据固定时的输出偏差，不能单独证明窗口修复有效。
   5. **`R0-4` 逐层、逐头初筛**。在同一批样本上，对齐问题输入前的状态，逐层、逐 GDN 头比较原历史与精确删除后的循环矩阵，Conv 状态分开统计。按距离汇总相对偏差，检查高偏差是否集中在少数层或头。偏差大小不能直接说明修复该头能改善任务质量。
-  6. **`R0-5` 公开真实轨迹验证**。先通过[共用加性诊断](r0/supplement.md)自检，再从 `SWE-rebench` 抽取 20–50 个不同任务，按[真实轨迹方案](r0/phase-c.md)控制题型、删除长度、位置与后缀长度，拆分干净和自然耦合的 `RETRACT`。报告全样本 KL / Top-1、A 正确条件下的完整答案保持率及覆盖率、额外旧事实残留率，另列单独恢复 KV 的正负变化及两个加性 KL。
-  7. **`R0-6` 决策与可选原型**。C 验收后按 [D0](r0/phase-d.md) 原定的窗口与层头规则计票。无候选或预算不足就记录跳过。符合条件也只做一个 L1 原型，配对比较 L0/L1/L3 的质量、重算范围、耗时和存储。直接换入精确状态只作诊断。
+  6. **`R0-5` 公开真实轨迹验证**。通过[共用加性诊断](r0/supplement.md)自检后，从 `SWE-rebench` 冻结 30 个不同任务，按[真实轨迹方案](r0/phase-c.md)拆分冗余删除、干净撤销和自然耦合撤销。24 个探索任务用于测量首步 KL、Top-1、完整答案保持率、额外旧事实残留率及两个加性 KL。6 个留出任务零预测，交给 R1。
+  7. **`R0-6` 决策与可选原型**。按 [D0 规则](r0/phase-d.md)计票，两档窗口在两种语义下均为 0/10，单头最高分别为 1/10、0/10，均低于 6/10。[正式裁决](r0/results/phase-d0.md)为 `skipped`。本轮未执行 L0/L1/L3 原型对照，直接换入精确状态只作诊断。
   8. **R0 补充机制实验**。D0 后依次做[位置与长度对照、双向行为约束撤销](r0/supplement.md)。前者以 2×2 估计位置与长度差异，第五格单列重放原 B2 长距端点。后者在同一任务交换新旧规则，检查旧规则残留。两批与 C 使用相同的加性指标，独立保存，均不回填 D0 票数。
 
 R0 仅在探索集筛选窗口、层和头，独立留出任务不参与选型。向 R1 交付样本与任务划分、删除边界、问题、模型与分词器版本、四组结果、代表距离和失效例。有原型时附配置与对照结果。保留负例，不在 Python 中扩展完整基线或在线选择器。

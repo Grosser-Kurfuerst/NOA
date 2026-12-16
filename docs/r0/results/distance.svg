@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="382" viewBox="0 0 940 382" role="img" aria-labelledby="title desc">
+  <title id="title">B3 五档后缀距离与首步 KL 均值</title>
+  <desc id="desc">每点 10 个任务。EVICT 和 RETRACT 的 D 组平均误差从 1024 到 4096 Token 均回升。虚线为 B1 数值参考。五档距离按类别等距绘制。</desc>
+  <defs>
+    <rect id="square" x="-4" y="-4" width="8" height="8"/>
+    <circle id="circle" r="5"/>
+    <path id="diamond" d="M0 -6 L6 0 0 6 -6 0 Z"/>
+  </defs>
+  <rect width="940" height="382" rx="12" fill="#f7f9fc"/>
+  <g font-family="system-ui, sans-serif" font-size="14" fill="#23334b">
+    <text x="26" y="30" font-weight="600">平均首步 KL（×10⁻³）</text>
+    <path d="M243 25h34" stroke="#0069a6" stroke-width="2.5"/>
+    <use href="#square" x="260" y="25" fill="#0069a6"/>
+    <text x="285" y="30">B · KV</text>
+    <path d="M397 25h34" stroke="#c0540d" stroke-width="2.5"/>
+    <use href="#circle" x="414" y="25" fill="#c0540d"/>
+    <text x="439" y="30">C · GDN + Conv</text>
+    <path d="M618 25h34" stroke="#6c3b9a" stroke-width="2.5"/>
+    <use href="#diamond" x="635" y="25" fill="#6c3b9a"/>
+    <text x="660" y="30">D · L0</text>
+    <path d="M745 25h35" stroke="#596778" stroke-dasharray="5 4" stroke-width="1.5"/>
+    <text x="790" y="30">τKL ≈ 2.371</text>
+    <g text-anchor="middle">
+      <text x="246" y="65" font-size="17" font-weight="600">EVICT</text>
+      <path d="M56 306h380" stroke="#d0dae5"/>
+      <text x="38" y="311">0</text>
+      <path d="M56 250h380" stroke="#d0dae5"/>
+      <text x="38" y="255">2</text>
+      <path d="M56 194h380" stroke="#d0dae5"/>
+      <text x="38" y="199">4</text>
+      <path d="M56 138h380" stroke="#d0dae5"/>
+      <text x="38" y="143">6</text>
+      <path d="M56 82h380" stroke="#d0dae5"/>
+      <text x="38" y="87">8</text>
+      <path d="M56 239.61h380" stroke="#596778" stroke-dasharray="5 4" stroke-width="1.5"/>
+      <text x="66" y="333">0</text>
+      <text x="156" y="333">64</text>
+      <text x="246" y="333">256</text>
+      <text x="336" y="333">1024</text>
+      <text x="426" y="333">4096</text>
+      <g fill="#6c3b9a">
+        <polyline fill="none" stroke="#6c3b9a" stroke-width="2.5" points="66,216.32 156,227.53 246,260.77 336,275.92 426,260.14"/>
+        <use href="#diamond" x="66" y="216.32"/>
+        <use href="#diamond" x="156" y="227.53"/>
+        <use href="#diamond" x="246" y="260.77"/>
+        <use href="#diamond" x="336" y="275.92"/>
+        <use href="#diamond" x="426" y="260.14"/>
+      </g>
+      <g fill="#c0540d">
+        <polyline fill="none" stroke="#c0540d" stroke-width="2.5" points="66,216.32 156,253.91 246,294 336,292.58 426,288.1"/>
+        <use href="#circle" x="66" y="216.32" transform="translate(66 216.32) scale(.60) translate(-66 -216.32)"/>
+        <use href="#circle" x="156" y="253.91"/>
+        <use href="#circle" x="246" y="294"/>
+        <use href="#circle" x="336" y="292.58"/>
+        <use href="#circle" x="426" y="288.1"/>
+      </g>
+      <g fill="#0069a6">
+        <polyline fill="none" stroke="#0069a6" stroke-width="2.5" points="66,306 156,293.66 246,299.81 336,301.01 426,299.09"/>
+        <use href="#square" x="66" y="306"/>
+        <use href="#square" x="156" y="293.66"/>
+        <use href="#square" x="246" y="299.81"/>
+        <use href="#square" x="336" y="301.01"/>
+        <use href="#square" x="426" y="299.09"/>
+      </g>
+    </g>
+    <g text-anchor="middle">
+      <text x="708" y="65" font-size="17" font-weight="600">RETRACT</text>
+      <path d="M518 306h380" stroke="#d0dae5"/>
+      <text x="500" y="311">0</text>
+      <path d="M518 250h380" stroke="#d0dae5"/>
+      <text x="500" y="255">2</text>
+      <path d="M518 194h380" stroke="#d0dae5"/>
+      <text x="500" y="199">4</text>
+      <path d="M518 138h380" stroke="#d0dae5"/>
+      <text x="500" y="143">6</text>
+      <path d="M518 82h380" stroke="#d0dae5"/>
+      <text x="500" y="87">8</text>
+      <path d="M518 239.61h380" stroke="#596778" stroke-dasharray="5 4" stroke-width="1.5"/>
+      <text x="528" y="333">0</text>
+      <text x="618" y="333">64</text>
+      <text x="708" y="333">256</text>
+      <text x="798" y="333">1024</text>
+      <text x="888" y="333">4096</text>
+      <g fill="#6c3b9a">
+        <polyline fill="none" stroke="#6c3b9a" stroke-width="2.5" points="528,144.58 618,105.31 708,282.35 798,291.68 888,273.79"/>
+        <use href="#diamond" x="528" y="144.58"/>
+        <use href="#diamond" x="618" y="105.31"/>
+        <use href="#diamond" x="708" y="282.35"/>
+        <use href="#diamond" x="798" y="291.68"/>
+        <use href="#diamond" x="888" y="273.79"/>
+      </g>
+      <g fill="#c0540d">
+        <polyline fill="none" stroke="#c0540d" stroke-width="2.5" points="528,144.58 618,160.54 708,290.63 798,298.66 888,298.18"/>
+        <use href="#circle" x="528" y="144.58" transform="translate(528 144.58) scale(.60) translate(-528 -144.58)"/>
+        <use href="#circle" x="618" y="160.54"/>
+        <use href="#circle" x="708" y="290.63"/>
+        <use href="#circle" x="798" y="298.66"/>
+        <use href="#circle" x="888" y="298.18"/>
+      </g>
+      <g fill="#0069a6">
+        <polyline fill="none" stroke="#0069a6" stroke-width="2.5" points="528,306 618,303.54 708,300.08 798,304.18 888,297.66"/>
+        <use href="#square" x="528" y="306"/>
+        <use href="#square" x="618" y="303.54"/>
+        <use href="#square" x="708" y="300.08"/>
+        <use href="#square" x="798" y="304.18"/>
+        <use href="#square" x="888" y="297.66"/>
+      </g>
+    </g>
+    <text x="470" y="365" text-anchor="middle" fill="#465873">后缀长度 d（Token，五档等距展示） · 每点 10 个任务 · d = 0 时 C、D 重合</text>
+  </g>
+</svg>
