@@ -6,6 +6,7 @@
     distance  B3 五档距离扫描与逐层逐头偏差
     traces    C 阶段真实轨迹（selfcheck / candidates / freeze / evaluate）
     repair    D 阶段修复候选筛选（D0 select）
+    supplement 补充实验（位置对照 Position）
 """
 from __future__ import annotations
 
@@ -65,6 +66,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sel = repair_sub.add_parser("select", help="D0：离线筛选窗口/层头候选并写出决策")
     p_sel.add_argument("--run", required=True, help="$RUN 运行目录")
     p_sel.add_argument("--seed", type=int, default=42)
+
+    p_supp = sub.add_parser("supplement", help="补充实验（加性诊断后的位置/行为对照）")
+    supp_sub = p_supp.add_subparsers(dest="supplement_action", required=True)
+    p_pos = supp_sub.add_parser("position", help="补充实验一：旧事实距离与删除长度")
+    p_pos.add_argument("--run", required=True, help="$RUN 运行目录")
+    p_pos.add_argument("--seed", type=int, default=42)
     return ap
 
 
@@ -122,6 +129,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.repair_action == "select":
             return repair.run_select(args.run, str(root), seed=args.seed)
         raise SystemExit(f"未知 repair 子命令：{args.repair_action}")
+    if args.command == "supplement":
+        from . import supplement
+
+        if args.supplement_action == "position":
+            return supplement.run_position(args.run, str(root), seed=args.seed)
+        raise SystemExit(f"未知 supplement 子命令：{args.supplement_action}")
     raise SystemExit(f"未知命令：{args.command}")
 
 
