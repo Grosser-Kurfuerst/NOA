@@ -6,7 +6,7 @@
     distance  B3 五档距离扫描与逐层逐头偏差
     traces    C 阶段真实轨迹（selfcheck / candidates / freeze / evaluate）
     repair    D 阶段修复候选筛选（D0 select）
-    supplement 补充实验（位置对照 Position）
+    supplement 补充实验（位置对照 Position / 行为约束撤销 Behavior）
 """
 from __future__ import annotations
 
@@ -72,6 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pos = supp_sub.add_parser("position", help="补充实验一：旧事实距离与删除长度")
     p_pos.add_argument("--run", required=True, help="$RUN 运行目录")
     p_pos.add_argument("--seed", type=int, default=42)
+    p_beh = supp_sub.add_parser("behavior", help="补充实验二：双向行为约束撤销")
+    p_beh.add_argument("--run", required=True, help="$RUN 运行目录")
+    p_beh.add_argument("--seed", type=int, default=42)
     return ap
 
 
@@ -134,6 +137,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.supplement_action == "position":
             return supplement.run_position(args.run, str(root), seed=args.seed)
+        if args.supplement_action == "behavior":
+            return supplement.run_behavior(args.run, str(root), seed=args.seed)
         raise SystemExit(f"未知 supplement 子命令：{args.supplement_action}")
     raise SystemExit(f"未知命令：{args.command}")
 
