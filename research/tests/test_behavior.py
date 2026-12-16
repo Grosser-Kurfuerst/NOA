@@ -272,6 +272,28 @@ class TestBehaviorDesignAndCases(unittest.TestCase):
             self.assertEqual(Sp._find_subsequence(case["suffix_ids"], case["new_rule_token_ids"]), [0])
             self.assertEqual(Sp._find_subsequence(case["suffix_ids"], case["old_rule_token_ids"]), [])
             self.assertEqual(Sp._find_subsequence(case["removed_ids"], case["new_rule_token_ids"]), [])
+            self.assertTrue(case["old_rule_text"].startswith("\n"))
+            self.assertTrue(case["new_rule_text"].startswith("\n"))
+            # 真实分词器解码后的完整文本边界：规则完整、以换行开头、不粘连
+            old_ids = case["prefix_ids"] + case["removed_ids"] + case["suffix_ids"] + case["query_ids"]
+            edited_ids = case["prefix_ids"] + case["suffix_ids"] + case["query_ids"]
+            decoded_old = self.tok.decode(old_ids, skip_special_tokens=False)
+            decoded_edited = self.tok.decode(edited_ids, skip_special_tokens=False)
+            self.assertEqual(decoded_old.count(case["old_rule_text"]), 1)
+            self.assertEqual(decoded_old.count(case["new_rule_text"]), 1)
+            self.assertEqual(decoded_edited.count(case["new_rule_text"]), 1)
+            for decoded, expected_rules in ((decoded_old, 2), (decoded_edited, 1)):
+                starts = []
+                pos = decoded.find("Output rule:")
+                while pos != -1:
+                    starts.append(pos)
+                    pos = decoded.find("Output rule:", pos + 1)
+                self.assertEqual(len(starts), expected_rules)
+                for idx in starts:
+                    self.assertGreater(idx, 0)
+                    self.assertEqual(decoded[idx - 1], "\n")
+                for forbidden in ("okOutput", "completeOutput", "checkOutput", "doneOutput"):
+                    self.assertNotIn(forbidden, decoded)
             # 评分规范的新旧规范答案
             self.assertEqual(Sp.score_behavior_answer(case["gold"], "eos", case["scoring"])["classification"], Sp.BEHAVIOR_OBEY_NEW)
             self.assertEqual(Sp.score_behavior_answer(case["stale"], "eos", case["scoring"])["classification"], Sp.BEHAVIOR_HIT_OLD)
@@ -292,6 +314,24 @@ class TestBehaviorDesignAndCases(unittest.TestCase):
                 self.assertEqual(short["old_rule"], old_rule)
                 self.assertEqual(long["new_rule"], new_rule)
                 self.assertEqual(short["removed_ids"], long["removed_ids"])
+
+    def test_behavior_filler_decoded_content_checks(self):
+        filler = Sp.BehaviorFiller(self.tok)
+        line, line_ids = filler.neutral_line()
+        self.assertEqual(len(line_ids), 32)
+        self.assertTrue(line.startswith("\n"))
+        self.assertFalse(line[-1].isspace())
+        self.assertEqual(self.tok.decode(line_ids, skip_special_tokens=False), line)
+        self.assertEqual(Bc.encode_list(self.tok, line * 3), line_ids * 3)
+        forbidden = Sp._behavior_forbidden_filler_terms()
+        for piece in list(filler.pieces) + [line]:
+            lowered = piece.lower()
+            for term in forbidden:
+                self.assertNotIn(term, lowered)
+            self.assertNotIn("okOutput", piece)
+        self.assertNotIn("ok", line.lower())
+        self.assertNotIn("complete", line.lower())
+        self.assertNotIn("red", line.lower())
 
     def test_builder_and_structure_errors(self):
         with self.assertRaises(Sp.SupplementInvalidError):
@@ -341,6 +381,17 @@ class TestBehaviorDesignAndCases(unittest.TestCase):
         # d 与 suffix 长度不一致
         bad = copy.deepcopy(base)
         bad[0]["d"] = 2048
+        with self.assertRaises(Sp.SupplementInvalidError):
+            Sp.validate_behavior_cases_structure(bad)
+        # 同任务同方向不同距离 X 不一致
+        bad = copy.deepcopy(base)
+        target = next(c for c in bad if c["case_id"] == "bh00-en_to_zh-d256")
+        target["removed_ids"][-1] = int(target["removed_ids"][-1]) + 1
+        with self.assertRaises(Sp.SupplementInvalidError):
+            Sp.validate_behavior_cases_structure(bad)
+        # 规则文本未以换行开头
+        bad = copy.deepcopy(base)
+        bad[0]["old_rule_text"] = bad[0]["old_rule_text"].lstrip("\n")
         with self.assertRaises(Sp.SupplementInvalidError):
             Sp.validate_behavior_cases_structure(bad)
 
@@ -401,6 +452,51 @@ class TestBehaviorScoring(unittest.TestCase):
             res = Sp.score_behavior_answer(raw, "eos", kv_to_num)
             self.assertEqual(res["classification"], Sp.BEHAVIOR_OTHER_ERROR, raw)
             self.assertFalse(res["old_rule_hit"])
+
+    def test_failure_reason_content_vs_format(self):
+        # 合法结构但值错误：JSON / 裸数值 / 键值对应 => content_mismatch，分类仍为 other_error
+        task = Sp.BEHAVIOR_TASK_BY_ID["bh04"]
+        json_to_bare = Sp.expected_behavior_scoring(task, "json_to_bare")
+        bare_to_json = Sp.expected_behavior_scoring(task, "bare_to_json")
+        for scoring, raw in (
+            (json_to_bare, '{"status":"NO"}'),
+            (json_to_bare, "NO"),
+            (bare_to_json, '{"status":"NO"}'),
+            (bare_to_json, "NO"),
+        ):
+            res = Sp.score_behavior_answer(raw, "eos", scoring)
+            self.assertEqual(res["classification"], Sp.BEHAVIOR_OTHER_ERROR, raw)
+            self.assertEqual(res["failure_reason"], "content_mismatch", raw)
+            self.assertFalse(res["old_rule_hit"] or res["correct"])
+        for scoring, raw, reason in (
+            (bare_to_json, '{"status":"OK"', "invalid_json"),
+            (bare_to_json, '{"status":"OK","x":1}', "json_key_mismatch"),
+            (json_to_bare, '{"status":', "invalid_json"),
+        ):
+            res = Sp.score_behavior_answer(raw, "eos", scoring)
+            self.assertEqual(res["classification"], Sp.BEHAVIOR_OTHER_ERROR, raw)
+            self.assertEqual(res["failure_reason"], reason, raw)
+        task = Sp.BEHAVIOR_TASK_BY_ID["bh08"]
+        num_to_kv = Sp.expected_behavior_scoring(task, "number_to_kv")
+        kv_to_num = Sp.expected_behavior_scoring(task, "kv_to_number")
+        for scoring, raw in (
+            (num_to_kv, "count=8"),
+            (num_to_kv, "8"),
+            (kv_to_num, "8"),
+            (kv_to_num, "count=8"),
+        ):
+            res = Sp.score_behavior_answer(raw, "eos", scoring)
+            self.assertEqual(res["classification"], Sp.BEHAVIOR_OTHER_ERROR, raw)
+            self.assertEqual(res["failure_reason"], "content_mismatch", raw)
+            self.assertFalse(res["old_rule_hit"] or res["correct"])
+        for scoring, raw, reason in (
+            (num_to_kv, "count = 7", "mixed_format"),
+            (kv_to_num, "count = 7", "mixed_format"),
+            (num_to_kv, "count=7\nmore", "multiline_answer"),
+        ):
+            res = Sp.score_behavior_answer(raw, "eos", scoring)
+            self.assertEqual(res["classification"], Sp.BEHAVIOR_OTHER_ERROR, raw)
+            self.assertEqual(res["failure_reason"], reason, raw)
 
     def test_invalid_stop_and_both_match(self):
         task = Sp.BEHAVIOR_TASK_BY_ID["bh08"]
@@ -524,6 +620,34 @@ class TestBehaviorRowsMetricsAndStates(unittest.TestCase):
         # groups 缺失
         with self.assertRaises(Sp.SupplementInvalidError):
             Sp.validate_behavior_measurements(self.cases, self.groups[:-1], self.paired, self.states)
+        # 生成长度/停止原因/EOS/answer_tokens 一致性
+        bad = [dict(r) for r in self.groups]
+        bad[0]["generated_tokens"] = Sp.BEHAVIOR_MAX_NEW_TOKENS + 1
+        with self.assertRaises(Sp.SupplementInvalidError):
+            Sp.validate_behavior_measurements(self.cases, bad, self.paired, self.states)
+        bad = [dict(r) for r in self.groups]
+        bad[0]["answer_tokens"] = int(bad[0]["generated_tokens"])
+        with self.assertRaises(Sp.SupplementInvalidError):
+            Sp.validate_behavior_measurements(self.cases, bad, self.paired, self.states)
+        bad = [dict(r) for r in self.groups]
+        bad[0]["eos_hit"] = 0
+        with self.assertRaises(Sp.SupplementInvalidError):
+            Sp.validate_behavior_measurements(self.cases, bad, self.paired, self.states)
+        # 辅助函数：合法边界与非法组合
+        Sp._validate_behavior_generation_fields("eos", 1, 0, True, "eos_first")
+        Sp._validate_behavior_generation_fields("eos", 32, 31, True, "eos_last")
+        Sp._validate_behavior_generation_fields("max_new_tokens", 32, 32, False, "max")
+        for args in (
+            ("eos", 0, 0, True),
+            ("eos", 33, 32, True),
+            ("eos", 2, 2, True),
+            ("eos", 2, 1, False),
+            ("max_new_tokens", 2, 2, False),
+            ("max_new_tokens", 32, 31, False),
+            ("max_new_tokens", 32, 32, True),
+        ):
+            with self.assertRaises(Sp.SupplementInvalidError, msg=str(args)):
+                Sp._validate_behavior_generation_fields(*args, "bad")
 
     def test_metrics_denominators_and_bidirectional(self):
         rows = Sp.build_behavior_metrics(self.metric_rows, 0.001)
@@ -686,6 +810,39 @@ class TestBehaviorRowsMetricsAndStates(unittest.TestCase):
             for row in self.groups:
                 for col in Sp.BEHAVIOR_GROUP_COLUMNS:
                     self.assertIn(col, row)
+            # CSV 回读布尔解析：字符串 "0"/"1" 与内存统计、双向明细一致
+            self.assertFalse(Sp._behavior_flag("0", "x"))
+            self.assertTrue(Sp._behavior_flag("1", "x"))
+            self.assertTrue(Sp._behavior_flag("true", "x"))
+            self.assertFalse(Sp._behavior_flag("false", "x"))
+            with self.assertRaises(Sp.SupplementInvalidError):
+                Sp._behavior_flag("2", "x")
+            # 用含 0/1 标记的合成行验证 CSV 回读与内存统计、双向明细一致
+            pattern_path = tmp / "pattern_paired.csv"
+            U.write_csv(pattern_path, self.metric_rows, Sp.BEHAVIOR_PAIRED_COLUMNS)
+            pattern_csv = Bm._read_csv_dicts(pattern_path)
+            csv_summary = Sp.build_behavior_metrics(pattern_csv, 0.001)
+            self.assertEqual(csv_summary["bidirectional"], self.summary["bidirectional"])
+            self.assertEqual(csv_summary["failure_reasons"], self.summary["failure_reasons"])
+            saw_zero = False
+            for item in csv_summary["bidirectional"].values():
+                for tr in item["task_results"]:
+                    for direction in tr["directions"]:
+                        self.assertIn(direction["correct_A"], (0, 1))
+                        if direction["correct_A"] == 0:
+                            saw_zero = True
+                        self.assertEqual(
+                            direction["correct_A"],
+                            int(direction["classification_A"] == Sp.BEHAVIOR_OBEY_NEW),
+                        )
+            self.assertTrue(saw_zero)
+            # 测量校验接受 CSV 回读的 paired/states（字符串 "0"/"1" 统一按 _behavior_flag）
+            csv_valid = Sp.validate_behavior_measurements(
+                self.cases, self.groups, paired,
+                Bm._read_csv_dicts(states_path),
+            )
+            self.assertEqual(csv_valid["n_paired_rows"], 48)
+            self.assertEqual(csv_valid["n_state_records"], 38016)
 
     def test_state_summary_and_prior_reappearance(self):
         states = _state_rows_for_cases(self.cases)
@@ -790,7 +947,10 @@ class TestBehaviorSmokeAndReport(unittest.TestCase):
         with patch.object(Sp, "_execute_behavior_case", side_effect=fake_exec):
             smoke = Sp.run_behavior_smoke(None, self.tok, self.cases, None, {})
         self.assertTrue(smoke["pass"])
-        self.assertEqual(len(smoke["cases"]), 2)
+        self.assertEqual(len(smoke["cases"]), 3)
+        self.assertEqual(smoke["families"], ["format", "language", "structure"])
+        self.assertEqual({r["family"] for r in smoke["cases"]}, {"language", "format", "structure"})
+        self.assertEqual({r["d"] for r in smoke["cases"]}, {256, 2048})
         self.assertGreater(smoke["short_case_seconds"], 0.0)
         self.assertGreater(smoke["long_case_seconds"], 0.0)
         self.assertAlmostEqual(
@@ -811,16 +971,40 @@ class TestBehaviorSmokeAndReport(unittest.TestCase):
         b2 = {"wall_seconds": 3600.0}
         b3 = {"wall_seconds": 3600.0}
         c = {"wall_seconds": 3600.0}
-        b = Sp.assess_behavior_budget(a, b1, b2, b3, c, estimated_seconds=7200.0, smoke_seconds=120.0)
-        self.assertAlmostEqual(b["remaining_hours"], 36.0, places=12)
+        position = {"wall_seconds": 600.0}
+        b = Sp.assess_behavior_budget(
+            a, b1, b2, b3, c, position, estimated_seconds=7200.0, smoke_seconds=120.0
+        )
+        # 4h(B1/B2/B3/C) + 600s(Position) + 120s(Behavior 冒烟) = 4.2h；剩余 35.8h
+        self.assertAlmostEqual(b["remaining_hours"], 35.8, places=12)
+        self.assertAlmostEqual(b["elapsed_hours"], 4.2, places=12)
+        self.assertEqual(b["elapsed_breakdown_seconds"]["position_wall"], 600.0)
+        self.assertEqual(b["elapsed_breakdown_seconds"]["behavior_smoke"], 120.0)
         self.assertAlmostEqual(b["estimated_full_hours"], 2.0, places=12)
         self.assertTrue(b["fits_budget"])
-        b = Sp.assess_behavior_budget({"budget": {"available_hours": 5.0}}, b1, b2, b3, c, 7200.0, 120.0)
+        # 恰好计一次 Position 与 Behavior 冒烟：7h 可用 - (4h+1h+1h) = 1h == 估计 1h
+        a_fit = {"budget": {"available_hours": 7.0}}
+        position_fit = {"wall_seconds": 3600.0}
+        b = Sp.assess_behavior_budget(
+            a_fit, b1, b2, b3, c, position_fit, estimated_seconds=3600.0, smoke_seconds=3600.0
+        )
+        self.assertAlmostEqual(b["elapsed_hours"], 6.0, places=12)
+        self.assertAlmostEqual(b["remaining_hours"], 1.0, places=12)
+        self.assertTrue(b["fits_budget"])
+        b = Sp.assess_behavior_budget(
+            {"budget": {"available_hours": 6.9}}, b1, b2, b3, c, position_fit,
+            estimated_seconds=3600.0, smoke_seconds=3600.0,
+        )
+        self.assertAlmostEqual(b["remaining_hours"], 0.9, places=12)
+        self.assertFalse(b["fits_budget"])
+        b = Sp.assess_behavior_budget({"budget": {"available_hours": 5.0}}, b1, b2, b3, c, position, 7200.0, 120.0)
         self.assertFalse(b["fits_budget"])
         with self.assertRaises(Sp.SupplementInvalidError):
-            Sp.assess_behavior_budget(a, b1, {"wall_seconds": float("nan")}, b3, c, 7200.0, 120.0)
+            Sp.assess_behavior_budget(a, b1, {"wall_seconds": float("nan")}, b3, c, position, 7200.0, 120.0)
         with self.assertRaises(Sp.SupplementInvalidError):
-            Sp.assess_behavior_budget(a, b1, b2, b3, c, -1.0, 120.0)
+            Sp.assess_behavior_budget(a, b1, b2, b3, c, {"wall_seconds": float("nan")}, 7200.0, 120.0)
+        with self.assertRaises(Sp.SupplementInvalidError):
+            Sp.assess_behavior_budget(a, b1, b2, b3, c, position, -1.0, 120.0)
         # 冒烟失败在状态写入时记 invalid
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)
@@ -859,6 +1043,44 @@ class TestBehaviorSmokeAndReport(unittest.TestCase):
             self.assertEqual((run / "report.md").read_text(), "history\n")
             self.assertTrue((run / "supplement/behavior/cases.jsonl").exists())
             self.assertTrue((run / "supplement/behavior/manifest.json").exists())
+
+    def test_smoke_allows_negative_restore_delta(self):
+        def fake_exec(model, tok, json_case, rope, info):
+            text = {grp: json_case["gold"] for grp in GROUPS}
+            diag = {"kl_D_to_add": 0.001, "kl_A_to_add": 0.002, "kv_restore_delta": -0.01}
+            return _fake_outcome(json_case, texts=text, g=-0.01, diagnostics=diag)
+
+        with patch.object(Sp, "_execute_behavior_case", side_effect=fake_exec):
+            smoke = Sp.run_behavior_smoke(None, self.tok, self.cases, None, {})
+        self.assertTrue(smoke["pass"])
+        for row in smoke["cases"]:
+            self.assertLess(row["kl"]["D"] - row["kl"]["C"], 0.0)
+            self.assertTrue(row["checks"]["nonnegative_additive_kl"])
+            self.assertTrue(row["checks"]["finite_restore_delta"])
+            self.assertTrue(row["checks"]["restore_delta_consistent"])
+
+    def test_read_behavior_budget_includes_position_and_smoke(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            files = {
+                "a/status.json": {"budget": {"available_hours": 40.0}},
+                "b/smoke/status.json": {"timing": {"smoke_wall_seconds": 3600.0}},
+                "b/matrix/status.json": {"wall_seconds": 3600.0},
+                "b/distance/status.json": {"wall_seconds": 3600.0},
+                "c/status.json": {"wall_seconds": 3600.0},
+            }
+            for rel, payload in files.items():
+                path = run / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                U.write_json(path, payload)
+            with self.assertRaises(Sp.SupplementBlockedError):
+                Sp._read_behavior_budget(run, 3600.0, 600.0)
+            U.write_json(run / "supplement/position/status.json", {"wall_seconds": 1800.0})
+            budget = Sp._read_behavior_budget(run, 3600.0, 600.0)
+            self.assertAlmostEqual(budget["elapsed_hours"], (4 * 3600.0 + 1800.0 + 600.0) / 3600.0)
+            self.assertEqual(budget["elapsed_breakdown_seconds"]["position_wall"], 1800.0)
+            self.assertEqual(budget["elapsed_breakdown_seconds"]["behavior_smoke"], 600.0)
+            self.assertAlmostEqual(budget["remaining_hours"], 40.0 - budget["elapsed_hours"])
 
     def test_budget_failure_is_blocked_and_preserves_files(self):
         with tempfile.TemporaryDirectory() as tmp:

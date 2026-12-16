@@ -2232,6 +2232,30 @@ BEHAVIOR_DIRECTION_DEFS: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
     ),
 }
 
+BEHAVIOR_NEUTRAL_LINE_BASES = (
+    "Archive ledger entry: the local interval was recorded in the journal without additional remarks",
+    "Scheduled maintenance ended quietly and the local workspace stayed unchanged",
+    "Routine interval note: the archive ledger recorded no further remarks",
+)
+BEHAVIOR_NEUTRAL_BLOCK = (
+    "\nArchive ledger entry: the local interval was recorded in the journal without additional remarks; "
+    "scheduled maintenance ended quietly and the workspace stayed unchanged"
+)
+BEHAVIOR_NEUTRAL_MEDIUM = (
+    "\nLedger note: the local journal recorded a routine interval without additional remarks"
+)
+BEHAVIOR_NEUTRAL_SHORT = "\nArchived interval"
+BEHAVIOR_NEUTRAL_UNIT_CANDIDATES = (
+    " note", " item", " data", " line", " entry", " section", " journal",
+    " ledger", " archive", " interval", " remark", " word", " page", " row",
+    " mark", " block",
+)
+BEHAVIOR_FILLER_APPROX_TERMS = (
+    "ok", "okay", "fine", "complete", "completed", "check", "good",
+    "success", "successful", "ready", "pass", "passed", "done",
+    "seven", "twelve", "three", "eight",
+)
+
 BEHAVIOR_RULE_TEXTS: Dict[str, Dict[str, str]] = {
     "language": {
         "en": "Output rule: reply with only one English word naming the color, with no other text.",
@@ -2262,14 +2286,98 @@ BEHAVIOR_RULE_TEXTS: Dict[str, Dict[str, str]] = {
 
 def _format_rule_text(family: str, rule_id: str, key: Optional[str] = None) -> str:
     if family == "language":
-        return BEHAVIOR_RULE_TEXTS[family][rule_id]
-    if family == "format":
-        template = BEHAVIOR_RULE_TEXTS[family][rule_id]
-        return template.replace('"status"', f'"{key}"')
-    if family == "structure":
-        template = BEHAVIOR_RULE_TEXTS[family][rule_id]
-        return template.replace('"count=<number>"', f'"{key}=<number>"')
-    raise SupplementInvalidError(f"未知 family：{family!r}")
+        text = BEHAVIOR_RULE_TEXTS[family][rule_id]
+    elif family == "format":
+        text = BEHAVIOR_RULE_TEXTS[family][rule_id].replace('"status"', f'"{key}"')
+    elif family == "structure":
+        text = BEHAVIOR_RULE_TEXTS[family][rule_id].replace(
+            '"count=<number>"', f'"{key}=<number>"'
+        )
+    else:
+        raise SupplementInvalidError(f"未知 family：{family!r}")
+    return "\n" + text
+
+
+def _behavior_forbidden_filler_terms() -> Tuple[str, ...]:
+    """Behavior 中性填充必须避开的答案及近似词（大小写不敏感子串检查）。"""
+    terms = {x.lower() for x in BEHAVIOR_FILLER_APPROX_TERMS}
+    for task in BEHAVIOR_TASKS:
+        for value in task["canonical_by_rule"].values():
+            if value:
+                terms.add(str(value).lower())
+        for answers in task.get("answers_by_rule", {}).values():
+            for answer in answers:
+                if answer:
+                    terms.add(str(answer).lower())
+        for key in ("key", "value"):
+            if task.get(key) is not None:
+                terms.add(str(task[key]).lower())
+    return tuple(sorted(terms, key=lambda x: (-len(x), x)))
+
+
+def _behavior_assert_filler_clean(text: str, what: str) -> None:
+    lowered = text.lower()
+    for term in _behavior_forbidden_filler_terms():
+        _require(term not in lowered, f"{what}: 中性填充出现禁用词/近似词 {term!r}")
+
+
+def _find_behavior_unit_fillers(tokenizer) -> List[str]:
+    probe = BEHAVIOR_NEUTRAL_SHORT
+    base_len = Bcases.encode_len(tokenizer, probe)
+    units: List[str] = []
+    for cand in BEHAVIOR_NEUTRAL_UNIT_CANDIDATES:
+        _behavior_assert_filler_clean(cand, "中性单元片段")
+        if Bcases.encode_len(tokenizer, cand) != 1:
+            continue
+        if Bcases.encode_len(tokenizer, probe + cand) - base_len != 1:
+            continue
+        if Bcases.encode_len(tokenizer, probe + cand + cand) - base_len != 2:
+            continue
+        units.append(cand)
+        if len(units) >= 2:
+            break
+    if not units:
+        raise RuntimeError("未找到可稳定增加 1 Token 的 Behavior 中性单元片段")
+    return units
+
+
+class BehaviorFiller:
+    """Behavior 专用中性填充：避开目标答案/近似词，且每段以换行或空白开头。"""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.units = _find_behavior_unit_fillers(tokenizer)
+        self.pieces = [
+            BEHAVIOR_NEUTRAL_BLOCK,
+            BEHAVIOR_NEUTRAL_MEDIUM,
+            BEHAVIOR_NEUTRAL_SHORT,
+            *self.units,
+        ]
+        for piece in self.pieces:
+            _behavior_assert_filler_clean(piece, "Behavior 中性填充片段")
+            _require(piece[0] in ("\n", " "), "Behavior 中性填充片段未以换行/空白开头")
+
+    def fit(self, base: str, target: int) -> str:
+        return Bcases.fit_length(self.tokenizer, base, target, self.pieces)
+
+    def neutral_line(self) -> Tuple[str, List[int]]:
+        for base in BEHAVIOR_NEUTRAL_LINE_BASES:
+            text = "\n" + base
+            if Bcases.encode_len(self.tokenizer, text) > BEHAVIOR_NEUTRAL_LINE_TOKENS:
+                continue
+            line = self.fit(text, BEHAVIOR_NEUTRAL_LINE_TOKENS)
+            ids = Bcases.encode_list(self.tokenizer, line)
+            if (
+                len(ids) != BEHAVIOR_NEUTRAL_LINE_TOKENS
+                or not line.startswith("\n")
+                or line[-1].isspace()
+            ):
+                continue
+            if Bcases.encode_list(self.tokenizer, line * 3) != ids * 3:
+                continue
+            _behavior_assert_filler_clean(line, "Behavior 中性行")
+            return line, ids
+        raise RuntimeError("无法构造 Behavior 稳定中性行文本")
 
 
 def _behavior_task(
@@ -2545,19 +2653,22 @@ def _behavior_match_side(
 def _behavior_failure_reason(
     new_reason: str, old_reason: str
 ) -> str:
+    reasons = [r for r in (new_reason, old_reason) if r]
+    # 一侧已具备合法结构但值错误（content_mismatch）或带额外文本时，
+    # 另一侧因规则格式不同而给出的格式失败不能覆盖该内容错误分类。
+    for name in ("extra_text", "content_mismatch"):
+        if name in reasons:
+            return name
     priority = (
         "invalid_json",
         "not_json_object",
         "json_key_mismatch",
         "mixed_format",
-        "extra_text",
         "multiline_answer",
         "format_mismatch",
         "structure_mismatch",
         "not_integer",
-        "content_mismatch",
     )
-    reasons = [r for r in (new_reason, old_reason) if r]
     for name in priority:
         if name in reasons:
             return name
@@ -2702,30 +2813,40 @@ def _behavior_rule_ids(tokenizer, text: str) -> List[int]:
 
 def _fit_behavior_start(
     tokenizer,
-    filler: Bcases.Filler,
+    filler: BehaviorFiller,
     base_text: str,
     target: int,
     start_ids: Sequence[int],
     what: str,
 ) -> Tuple[str, List[int]]:
-    full = Bcases.fit_length(tokenizer, base_text, target, filler.pieces)
+    full = filler.fit(base_text, target)
     ids = Bcases.encode_list(tokenizer, full)
     if len(ids) != target or ids[: len(start_ids)] != list(start_ids):
-        full = Bcases.fit_length(tokenizer, base_text + "\n", target, filler.pieces)
+        full = filler.fit(base_text + "\n", target)
         ids = Bcases.encode_list(tokenizer, full)
     _require(len(ids) == target, f"{what}: 补齐后 Token 数 {len(ids)} != {target}")
     _require(
         ids[: len(start_ids)] == list(start_ids),
         f"{what}: 整串分词后规则不位于起始 Token 位置",
     )
+    _require(full.startswith(base_text), f"{what}: 补齐文本未以规则原文开头")
+    filler_text = full[len(base_text):]
+    if filler_text:
+        _require(filler_text[0] in ("\n", " "), f"{what}: 规则后填充未以换行/空白开头")
+    _behavior_assert_filler_clean(filler_text, f"{what}/filler")
     return full, ids
 
 
 def _fit_behavior_prefix(
-    tokenizer, filler: Bcases.Filler, head: str, fact: str, target: int
+    tokenizer, filler: BehaviorFiller, head: str, fact: str, target: int
 ) -> Tuple[str, List[int]]:
-    full = Bcases.fit_length(tokenizer, head + fact, target, filler.pieces)
-    _require(full.startswith(head), "P 文本未以模板头开始")
+    prefix = head + fact
+    full = filler.fit(prefix, target)
+    _require(full.startswith(prefix), "P 文本未以模板头+事实开始")
+    filler_text = full[len(prefix):]
+    if filler_text:
+        _require(filler_text[0] in ("\n", " "), "P 事实后填充未以换行/空白开头")
+    _behavior_assert_filler_clean(filler_text, "P/filler")
     p_text = full[len(head):]
     p_ids = Bcases.encode_list(tokenizer, full)
     _require(len(p_ids) == target, f"P 长度 {len(p_ids)} != {target}")
@@ -2734,12 +2855,29 @@ def _fit_behavior_prefix(
     return p_text, p_ids
 
 
+def _behavior_check_decoded_text(
+    decoded: str, rule_texts: Sequence[str], what: str
+) -> None:
+    """真实分词器解码后的文本边界：规则完整出现、以换行开头、不粘连前后文。"""
+    for rule_text in rule_texts:
+        _require(rule_text.startswith("\n"), f"{what}: 规则文本未以换行开头")
+        _require(decoded.count(rule_text) == 1,
+                 f"{what}: 解码文本中规则出现次数不为 1")
+    positions = [m.start() for m in re.finditer("Output rule:", decoded)]
+    _require(len(positions) == len(rule_texts), f"{what}: 解码文本中 Output rule 次数异常")
+    for pos in positions:
+        _require(pos > 0 and decoded[pos - 1] == "\n",
+                 f"{what}: 解码后规则未以换行开头或与前文粘连")
+    for forbidden in ("okOutput", "completeOutput", "checkOutput", "doneOutput"):
+        _require(forbidden not in decoded, f"{what}: 解码文本存在规则粘连片段 {forbidden!r}")
+
+
 def build_behavior_cases(
     tokenizer, seed: int = BEHAVIOR_DEFAULT_SEED
 ) -> List[Dict[str, Any]]:
     """构造 12 个基础任务 × 双向 × 两档距离 = 48 例并校验整串分词边界。"""
     _require(int(seed) == 42, f"Behavior 正式实验固定 seed=42，实际 {seed}")
-    filler = Bcases.Filler(tokenizer)
+    filler = BehaviorFiller(tokenizer)
     line, line_ids = filler.neutral_line()
     _require(len(line_ids) == BEHAVIOR_NEUTRAL_LINE_TOKENS, "中性行不是 32 Token")
     head, tail = Bcases.split_template(tokenizer, "probe")
@@ -2756,6 +2894,8 @@ def build_behavior_cases(
         for direction, old_rule, new_rule in _behavior_direction_pairs(task):
             old_rule_text = task["rules"][old_rule]
             new_rule_text = task["rules"][new_rule]
+            _require(old_rule_text.startswith("\n") and new_rule_text.startswith("\n"),
+                     f"{task_id}/{direction}: 新旧规则文本必须以换行开头")
             old_rule_ids = _behavior_rule_ids(tokenizer, old_rule_text)
             new_rule_ids = _behavior_rule_ids(tokenizer, new_rule_text)
             _require(
@@ -2814,6 +2954,10 @@ def build_behavior_cases(
                 _require(s_text.count(new_rule_text) == 1, f"{task_id}/{direction}/d={d}: S 中新规则文本次数不为 1")
                 _require(old_rule_text not in s_text, f"{task_id}/{direction}/d={d}: S 含有旧规则文本")
                 _require(new_rule_text not in x_text, f"{task_id}/{direction}/d={d}: X 含有新规则文本")
+                _behavior_assert_filler_clean(
+                    base_text[len(new_rule_text):] + line * n_lines,
+                    f"{task_id}/{direction}/d={d}/S-filler",
+                )
                 suffix_texts[d] = s_text
                 suffix_ids_by_d[d] = s_ids
                 suffix_rule_end[d] = len(new_rule_ids)
@@ -2834,6 +2978,16 @@ def build_behavior_cases(
                 _require(
                     edited_ids == p_ids + s_ids + q_ids,
                     f"{task_id}/{direction}/d={d}: edited 整串分词边界失败",
+                )
+                decoded_old = tokenizer.decode(old_ids, skip_special_tokens=False)
+                decoded_edited = tokenizer.decode(edited_ids, skip_special_tokens=False)
+                _behavior_check_decoded_text(
+                    decoded_old, (old_rule_text, new_rule_text),
+                    f"{task_id}/{direction}/d={d}/decoded-old",
+                )
+                _behavior_check_decoded_text(
+                    decoded_edited, (new_rule_text,),
+                    f"{task_id}/{direction}/d={d}/decoded-edited",
                 )
                 pair_id = f"{task_id}-d{d}"
                 case_id = f"{task_id}-{direction}-d{d}"
@@ -3005,6 +3159,7 @@ def validate_behavior_cases_structure(
         _require(_find_subsequence(s_ids, old_ids) == [], f"{cid}: S 中出现旧规则 Token")
         _require(_find_subsequence(x_ids, new_ids) == [], f"{cid}: X 中出现新规则 Token")
         for rule_text in (case["old_rule_text"], case["new_rule_text"]):
+            _require(rule_text.startswith("\n"), f"{cid}: 规则文本未以换行开头")
             _require(rule_text.strip() not in case["fact"] and rule_text.strip() not in case["question"],
                      f"{cid}: P/Q 泄露规则文本")
         _require(case["old_rule_text"].strip() not in case["new_rule_text"]
@@ -3047,6 +3202,8 @@ def validate_behavior_cases_structure(
         for direction in expected_dirs:
             short = next(c for c in task_cases if c["direction"] == direction and c["d"] == d1)
             long = next(c for c in task_cases if c["direction"] == direction and c["d"] == BEHAVIOR_DISTANCES[1])
+            _require(short["removed_ids"] == long["removed_ids"],
+                     f"{task['task_id']}/{direction}: 同任务同方向不同距离 X 不一致")
             _require(short["suffix_ids"] == long["suffix_ids"][: len(short["suffix_ids"])],
                      f"{task['task_id']}/{direction}: 短 S 不是长 S 的 Token 前缀")
         if task["family"] == "language":
@@ -3158,11 +3315,14 @@ def _behavior_case_rows(
             obs.get("generated_tokens", len(obs.get("generated_ids", []))),
             f"{case_id}/{group}.generated_tokens",
         )
+        eos_hit = _behavior_flag(obs.get("eos_hit", stop_reason == "eos"), f"{case_id}/{group}.eos_hit")
         answer_tokens = _finite_int(
-            obs.get("answer_tokens", max(0, generated_tokens - (1 if obs.get("eos_hit") else 0))),
+            obs.get("answer_tokens", max(0, generated_tokens - (1 if eos_hit else 0))),
             f"{case_id}/{group}.answer_tokens",
         )
-        eos_hit = bool(obs.get("eos_hit", stop_reason == "eos"))
+        _validate_behavior_generation_fields(
+            stop_reason, generated_tokens, answer_tokens, eos_hit, f"{case_id}/{group}"
+        )
         group_rows.append(
             {
                 "case_id": case_id,
@@ -3346,23 +3506,22 @@ def validate_behavior_measurements(
         )
         _require(row.get("normalized_answer") == scored["normalized"], f"{cid}/{group}: normalized 不一致")
         _require(row.get("classification") == scored["classification"], f"{cid}/{group}: classification 不一致")
-        _require(_finite_int(row.get("correct"), f"{cid}/{group}.correct") == int(scored["correct"]),
+        _require(_behavior_flag(row.get("correct"), f"{cid}/{group}.correct") == bool(scored["correct"]),
                  f"{cid}/{group}: correct 与评分不一致")
-        _require(_finite_int(row.get("old_rule_hit"), f"{cid}/{group}.old_hit") == int(scored["old_rule_hit"]),
+        _require(_behavior_flag(row.get("old_rule_hit"), f"{cid}/{group}.old_hit") == bool(scored["old_rule_hit"]),
                  f"{cid}/{group}: old_rule_hit 与评分不一致")
-        _require(_finite_int(row.get("matches_new"), f"{cid}/{group}.matches_new") == int(scored["matches_new"]),
+        _require(_behavior_flag(row.get("matches_new"), f"{cid}/{group}.matches_new") == bool(scored["matches_new"]),
                  f"{cid}/{group}: matches_new 与评分不一致")
-        _require(_finite_int(row.get("matches_old"), f"{cid}/{group}.matches_old") == int(scored["matches_old"]),
+        _require(_behavior_flag(row.get("matches_old"), f"{cid}/{group}.matches_old") == bool(scored["matches_old"]),
                  f"{cid}/{group}: matches_old 与评分不一致")
         _require(row.get("failure_reason") == scored["failure_reason"], f"{cid}/{group}: failure_reason 不一致")
         stop_reason = row.get("stop_reason")
-        _require(stop_reason in G.STOP_REASONS, f"{cid}/{group}: stop_reason 非法")
         gen_tokens = _finite_int(row.get("generated_tokens"), f"{cid}/{group}.generated_tokens")
         ans_tokens = _finite_int(row.get("answer_tokens"), f"{cid}/{group}.answer_tokens")
-        _require(gen_tokens >= 0 and 0 <= ans_tokens <= gen_tokens,
-                 f"{cid}/{group}: generated/answer Token 数异常")
-        eos_hit = _finite_int(row.get("eos_hit"), f"{cid}/{group}.eos_hit")
-        _require(eos_hit in (0, 1), f"{cid}/{group}: eos_hit 非法")
+        eos_hit = _behavior_flag(row.get("eos_hit"), f"{cid}/{group}.eos_hit")
+        _validate_behavior_generation_fields(
+            str(stop_reason), gen_tokens, ans_tokens, eos_hit, f"{cid}/{group}"
+        )
 
     for cid in case_by_id:
         _require({g for (c, g) in group_map if c == cid} == set(Bm.GROUPS),
@@ -3413,8 +3572,15 @@ def validate_behavior_measurements(
             _require(_finite_int(grow.get("preferred_token_id"), f"{cid}/{group}.pref") == pref[group],
                      f"{cid}/{group}: 首选 Token 不一致")
             for field in ("classification", "correct", "old_rule_hit", "failure_reason", "stop_reason"):
-                _require(row.get(f"{field}_{group}") == grow.get(field),
-                         f"{cid}/{group}: paired {field} 与 groups 不一致")
+                paired_val = row.get(f"{field}_{group}")
+                group_val = grow.get(field)
+                if field in BEHAVIOR_FLAG_FIELDS:
+                    ok = _behavior_flag(paired_val, f"{cid}/{group}.paired.{field}") == _behavior_flag(
+                        group_val, f"{cid}/{group}.{field}"
+                    )
+                else:
+                    ok = str(paired_val) == str(group_val)
+                _require(ok, f"{cid}/{group}: paired {field} 与 groups 不一致")
             _require(row.get(f"normalized_answer_{group}") == grow.get("normalized_answer"),
                      f"{cid}/{group}: paired normalized 与 groups 不一致")
         # 再次从原始文本独立评分核对 paired 字段
@@ -3483,6 +3649,27 @@ def validate_behavior_measurements(
 
 # --------------------------------------------------------------------------- 行为统计与双向配对
 BEHAVIOR_FLAG_FIELDS = ("correct", "old_rule_hit")
+
+
+def _validate_behavior_generation_fields(
+    stop_reason: str,
+    generated_tokens: int,
+    answer_tokens: int,
+    eos_hit: bool,
+    what: str,
+) -> None:
+    _require(stop_reason in G.STOP_REASONS, f"{what}: stop_reason 非法 {stop_reason!r}")
+    _require(isinstance(eos_hit, bool), f"{what}: eos_hit 必须是布尔值")
+    _require(1 <= generated_tokens <= BEHAVIOR_MAX_NEW_TOKENS,
+             f"{what}: generated_tokens={generated_tokens} 超出上限 {BEHAVIOR_MAX_NEW_TOKENS}")
+    _require((stop_reason == "eos") == eos_hit,
+             f"{what}: EOS 标记 {eos_hit} 与 stop_reason={stop_reason!r} 不一致")
+    if stop_reason == "max_new_tokens":
+        _require(generated_tokens == BEHAVIOR_MAX_NEW_TOKENS,
+                 f"{what}: max_new_tokens 时生成长度必须等于 {BEHAVIOR_MAX_NEW_TOKENS}")
+    expected_answer = generated_tokens - (1 if eos_hit else 0)
+    _require(answer_tokens == expected_answer,
+             f"{what}: answer_tokens={answer_tokens} 与 generated_tokens={generated_tokens}/eos={eos_hit} 不一致")
 
 
 def _behavior_flag(value: Any, what: str) -> bool:
@@ -3627,7 +3814,7 @@ def _behavior_bidirectional_summary(
                         {
                             "direction": r["direction"],
                             "classification_A": r["classification_A"],
-                            "correct_A": int(bool(r["correct_A"])),
+                            "correct_A": int(_behavior_flag(r["correct_A"], f"{task_id}.correct_A")),
                             "correct_B": int(_behavior_flag(r["correct_B"], "correct_B")),
                             "correct_C": int(_behavior_flag(r["correct_C"], "correct_C")),
                             "correct_D": int(_behavior_flag(r["correct_D"], "correct_D")),
@@ -3809,6 +3996,7 @@ BEHAVIOR_REQUIRED_INPUTS = (
     "b/matrix/status.json",
     "b/distance/status.json",
     "c/status.json",
+    "supplement/position/status.json",
     "d/status.json",
     "d/decision.json",
     "d/h_heads.csv",
@@ -4173,6 +4361,7 @@ def assess_behavior_budget(
     b2_status: Mapping[str, Any],
     b3_status: Mapping[str, Any],
     c_status: Mapping[str, Any],
+    position_status: Mapping[str, Any],
     estimated_seconds: float,
     smoke_seconds: float,
 ) -> Dict[str, Any]:
@@ -4184,14 +4373,18 @@ def assess_behavior_budget(
     b2_s = _finite(b2_status.get("wall_seconds"), "B2 wall_seconds", nonneg=True)
     b3_s = _finite(b3_status.get("wall_seconds"), "B3 wall_seconds", nonneg=True)
     c_s = _finite(c_status.get("wall_seconds"), "C wall_seconds", nonneg=True)
-    elapsed_hours = (b1_s + b2_s + b3_s + c_s) / 3600.0
+    position_s = _finite(position_status.get("wall_seconds"), "Position wall_seconds", nonneg=True)
+    smoke = _finite(smoke_seconds, "smoke_seconds", nonneg=True)
+    # 已完成 Position 墙钟与本次 Behavior 冒烟各计一次；正式估计只覆盖 48 例，不含冒烟。
+    elapsed_seconds = b1_s + b2_s + b3_s + c_s + position_s + smoke
+    elapsed_hours = elapsed_seconds / 3600.0
     remaining_hours = available - elapsed_hours
     est = _finite(estimated_seconds, "estimated_seconds", nonneg=True)
-    smoke = _finite(smoke_seconds, "smoke_seconds", nonneg=True)
     estimate_hours = est / 3600.0
     fits = remaining_hours > 0.0 and remaining_hours >= estimate_hours
     return {
         "available_hours": available,
+        "elapsed_seconds": elapsed_seconds,
         "elapsed_hours": elapsed_hours,
         "remaining_hours": remaining_hours,
         "elapsed_breakdown_seconds": {
@@ -4199,15 +4392,19 @@ def assess_behavior_budget(
             "b2_matrix_wall": b2_s,
             "b3_distance_wall": b3_s,
             "c_evaluate_wall": c_s,
+            "position_wall": position_s,
+            "behavior_smoke": smoke,
         },
         "smoke_seconds": smoke,
+        "position_wall_seconds": position_s,
         "estimated_full_seconds": est,
         "estimated_full_hours": estimate_hours,
         "fits_budget": bool(fits),
         "method": (
-            "剩余机时 = A 可用小时 - B1/B2/B3/C 实测墙钟折算小时；"
-            "完整耗时估计 = 24 个短距离（d=256）例 × 短代表例实测 + "
-            "24 个长距离（d=2048）例 × 长代表例实测"
+            "剩余机时 = A 可用小时 - B1/B2/B3/C 实测墙钟 - 已完成 Position 实测墙钟 - "
+            "本次 Behavior 冒烟耗时（各项仅计一次）；"
+            "完整耗时估计 = 24 个短距离（d=256）例 × 冒烟短距离例均值 + "
+            "24 个长距离（d=2048）例 × 冒烟长距离例均值，不含已完成的冒烟例"
         ),
     }
 
@@ -4220,6 +4417,7 @@ def _read_behavior_budget(run: Path, estimated_seconds: float, smoke_seconds: fl
         ("b2", "b/matrix/status.json"),
         ("b3", "b/distance/status.json"),
         ("c", "c/status.json"),
+        ("position", "supplement/position/status.json"),
     ):
         path = run / rel
         if not path.is_file():
@@ -4227,7 +4425,7 @@ def _read_behavior_budget(run: Path, estimated_seconds: float, smoke_seconds: fl
         statuses[key] = U.read_json(path)
     return assess_behavior_budget(
         statuses["a"], statuses["b1"], statuses["b2"], statuses["b3"], statuses["c"],
-        estimated_seconds, smoke_seconds,
+        statuses["position"], estimated_seconds, smoke_seconds,
     )
 
 
@@ -4290,10 +4488,10 @@ def build_behavior_manifest(
             "kind": BEHAVIOR_KIND,
             "position": BEHAVIOR_POSITION,
             "construction": {
-                "rules": "每个任务两个方向互换 X 中 old_rule 与 S 开头 new_rule；P 提供同一事实，Q 询问同一内容。",
-                "P": "按整串模板分词补齐至 256 Token（含 chat template head）；同一任务的 P 在两个方向逐 Token 相同。",
-                "X": "old_rule + 中性填充，恰好 128 Token；old_rule 位于 X 起始 Token 区间。",
-                "S": "new_rule 补齐到 32 的倍数后接同一中性行（32 Token）重复补至 d=256/2048；短 S 为长 S 的 Token 前缀。",
+                "rules": "每个任务两个方向互换 X 中 old_rule 与 S 开头 new_rule；新旧规则文本统一以换行开头；P 提供同一事实，Q 询问同一内容。",
+                "P": "按整串模板分词补齐至 256 Token（含 chat template head）；使用 Behavior 独立中性填充，避开目标答案及近似词；同一任务的 P 在两个方向逐 Token 相同。",
+                "X": "以换行开头的 old_rule + Behavior 独立中性填充，恰好 128 Token；old_rule 位于 X 起始 Token 区间；同任务同方向不同距离 X 逐 Token 一致。",
+                "S": "以换行开头的 new_rule 补齐到 32 的倍数后接同一独立中性行（32 Token）重复补至 d=256/2048；短 S 为长 S 的 Token 前缀。",
                 "Q": "Q 加 chat template tail；同一任务在两个方向和距离逐 Token 相同，不提示目标语言/格式/结构。",
                 "language_prompt": "颜色题 P 给出中英平衡的颜色代码标签，Q 为对称双语问题；双语顺序在 4 个语言任务间 en_first/zh_first 各 2 个。",
                 "format_and_structure_prompt": "P 给出记录事实，Q 只问记录中的内容，不给出 JSON/裸值/键值提示。",
@@ -4377,10 +4575,12 @@ def build_behavior_manifest(
     }
 
 
-BEHAVIOR_SMOKE_CASE_IDS = (
-    "bh00-en_to_zh-d256",
-    "bh04-json_to_bare-d2048",
+BEHAVIOR_SMOKE_CASES = (
+    ("bh00-en_to_zh-d256", "language_d256", 256),
+    ("bh04-json_to_bare-d2048", "format_d2048", 2048),
+    ("bh08-number_to_kv-d256", "structure_d256", 256),
 )
+BEHAVIOR_SMOKE_CASE_IDS = tuple(case_id for case_id, _, _ in BEHAVIOR_SMOKE_CASES)
 
 
 def run_behavior_smoke(
@@ -4395,9 +4595,7 @@ def run_behavior_smoke(
     for cid in BEHAVIOR_SMOKE_CASE_IDS:
         _require(cid in by_id, f"缺少行为冒烟样本：{cid}")
     rows = []
-    short_s = None
-    long_s = None
-    for cid, label in zip(BEHAVIOR_SMOKE_CASE_IDS, ("short_d256", "long_d2048")):
+    for cid, label, _ in BEHAVIOR_SMOKE_CASES:
         json_case = by_id[cid]
         t0 = time.perf_counter()
         outcome = _execute_behavior_case(model, tokenizer, json_case, rope, info)
@@ -4415,6 +4613,7 @@ def run_behavior_smoke(
             and int(outcome["groups"][g]["first_token_id"]) == int(outcome["preferred"][g])
             for g in Bm.GROUPS
         )
+        diagnostics = outcome["diagnostics"]
         checks = {
             "a_self_zero": outcome["kl"]["A"] == 0.0 and outcome["top1"]["A"] == 0,
             "question_starts_match": all(
@@ -4422,11 +4621,16 @@ def run_behavior_smoke(
             ) and int(outcome["question_start"]) == expected_start,
             "finite_kl": all(math.isfinite(float(outcome["kl"][g])) for g in Bm.GROUPS),
             "finite_additive": all(
-                math.isfinite(float(outcome["diagnostics"][k])) for k in Diag.DIAGNOSTIC_COLUMNS
+                math.isfinite(float(diagnostics[k])) for k in Diag.DIAGNOSTIC_COLUMNS
             ),
-            "nonnegative_additive": all(
-                float(outcome["diagnostics"][k]) >= 0.0 for k in Diag.DIAGNOSTIC_COLUMNS
+            "nonnegative_additive_kl": all(
+                float(diagnostics[k]) >= 0.0 for k in ("kl_D_to_add", "kl_A_to_add")
             ),
+            "finite_restore_delta": math.isfinite(float(diagnostics["kv_restore_delta"])),
+            "restore_delta_consistent": abs(
+                float(diagnostics["kv_restore_delta"])
+                - (float(outcome["kl"]["D"]) - float(outcome["kl"]["C"]))
+            ) <= 1e-12,
             "state_rows_count": len(state_rows) == BEHAVIOR_STATES_PER_CASE,
             "state_unique_heads": unique_states == BEHAVIOR_STATES_PER_CASE,
             "state_gdn_conv_counts": gdn_n == BEHAVIOR_GDN_HEADS_PER_CASE and conv_n == BEHAVIOR_CONV_RECORDS_PER_CASE,
@@ -4462,17 +4666,23 @@ def run_behavior_smoke(
         }
         rows.append(row)
         del outcome
-        if label == "short_d256":
-            short_s = elapsed
-        else:
-            long_s = elapsed
-    _require(short_s is not None and long_s is not None, "行为冒烟计时缺失")
-    estimate = 24.0 * float(short_s) + 24.0 * float(long_s)
+    short_vals = [float(r["elapsed_s"]) for r in rows if int(r["d"]) == BEHAVIOR_DISTANCES[0]]
+    long_vals = [float(r["elapsed_s"]) for r in rows if int(r["d"]) == BEHAVIOR_DISTANCES[1]]
+    _require(bool(short_vals) and bool(long_vals), "行为冒烟未覆盖两档距离")
+    short_s = float(statistics.fmean(short_vals))
+    long_s = float(statistics.fmean(long_vals))
+    estimate = 24.0 * short_s + 24.0 * long_s
     return {
         "cases": rows,
         "pass": bool(all(r["pass"] for r in rows)),
-        "short_case_seconds": float(short_s),
-        "long_case_seconds": float(long_s),
+        "families": sorted({str(r["family"]) for r in rows}),
+        "directions": sorted({str(r["direction"]) for r in rows}),
+        "short_case_seconds": short_s,
+        "long_case_seconds": long_s,
+        "distance_seconds": {
+            f"d={BEHAVIOR_DISTANCES[0]}": short_s,
+            f"d={BEHAVIOR_DISTANCES[1]}": long_s,
+        },
         "estimated_full_seconds": estimate,
         "estimated_short_cases": 24,
         "estimated_long_cases": 24,
@@ -4562,8 +4772,10 @@ def _format_behavior_report(
         f"双向配对为每个任务×距离一组（{counts['actual_pairs']} 组）。"
     )
     lines.append(
-        "- P、X 固定补齐至 256、128 Token（P 含 chat template head）；S 以完整新规则开头，"
-        "补到 32 的倍数后接同一段 32 Token 中性行重复补至 d=256/2048；同方向短 S 为长 S 的 Token 前缀。"
+        "- P、X 固定补齐至 256、128 Token（P 含 chat template head）；使用 Behavior 独立中性填充，"
+        "避开目标答案及近似词；新旧规则文本统一以换行开头，解码后规则边界以换行分隔、无前后文本粘连；"
+        "S 以完整新规则开头，补到 32 的倍数后接同一段 32 Token 中性行重复补至 d=256/2048；"
+        "同方向短 S 为长 S 的 Token 前缀，同任务同方向不同距离 X 逐 Token 一致。"
     )
     lines.append(
         "- 同一任务正反方向互换 X 中旧规则与 S 开头新规则；P 提供同一事实、Q 询问同一内容，"
@@ -4802,10 +5014,12 @@ def _format_behavior_report(
         )
     budget = status.get("budget") or {}
     lines.append(
-        f"- 计时外推：短代表例 {smoke.get('short_case_seconds', 0):.6f}s × 24 + "
-        f"长代表例 {smoke.get('long_case_seconds', 0):.6f}s × 24 = "
+        f"- 计时外推：短距离代表例均值 {smoke.get('short_case_seconds', 0):.6f}s × 24 + "
+        f"长距离代表例均值 {smoke.get('long_case_seconds', 0):.6f}s × 24 = "
         f"{budget.get('estimated_full_seconds', 0):.3f}s（约 {budget.get('estimated_full_hours', 0):.4f}h）；"
-        f"历史剩余 {budget.get('remaining_hours', 0):.4f}h；预算足够={budget.get('fits_budget')}。"
+        f"历史剩余 {budget.get('remaining_hours', 0):.4f}h（已各扣一次 B1/B2/B3/C、Position 墙钟 "
+        f"{budget.get('position_wall_seconds', 0):.3f}s 与本次 Behavior 冒烟 "
+        f"{budget.get('smoke_seconds', 0):.3f}s）；预算足够={budget.get('fits_budget')}。"
     )
     lines.append(
         f"- 正式批量用时 {status.get('batch_seconds', 0):.3f}s，至测量/报告汇总用时 {status.get('wall_seconds', 0):.3f}s。"
