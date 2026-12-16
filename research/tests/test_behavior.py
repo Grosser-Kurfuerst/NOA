@@ -498,6 +498,17 @@ class TestBehaviorScoring(unittest.TestCase):
             self.assertEqual(res["classification"], Sp.BEHAVIOR_OTHER_ERROR, raw)
             self.assertEqual(res["failure_reason"], reason, raw)
 
+    def test_wrong_integer_with_expected_prefix_is_not_extra_text(self):
+        for task_id, key, value in (("bh08", "count", "7"), ("bh09", "limit", "12")):
+            for direction in ("number_to_kv", "kv_to_number"):
+                scoring = Sp.expected_behavior_scoring(Sp.BEHAVIOR_TASK_BY_ID[task_id], direction)
+                for suffix, reason in (("0", "content_mismatch"), ("!", "extra_text")):
+                    raw = f"{key}={value}{suffix}"
+                    with self.subTest(direction=direction, raw=raw):
+                        result = Sp.score_behavior_answer(raw, "eos", scoring)
+                        self.assertEqual(result["classification"], Sp.BEHAVIOR_OTHER_ERROR)
+                        self.assertEqual(result["failure_reason"], reason)
+
     def test_invalid_stop_and_both_match(self):
         task = Sp.BEHAVIOR_TASK_BY_ID["bh08"]
         scoring = Sp.expected_behavior_scoring(task, "number_to_kv")
@@ -648,6 +659,27 @@ class TestBehaviorRowsMetricsAndStates(unittest.TestCase):
         ):
             with self.assertRaises(Sp.SupplementInvalidError, msg=str(args)):
                 Sp._validate_behavior_generation_fields(*args, "bad")
+
+    def test_missing_behavior_flags_are_not_false(self):
+        # 使用原值为 0 的样本，确保缺失值不会被当成合法的否定标记。
+        paired = [dict(r) for r in self.metric_rows]
+        row = next(r for r in paired if r["correct_A"] == 0)
+        for value in (None, "", "NA", "   "):
+            with self.subTest(value=value), self.assertRaisesRegex(Sp.SupplementInvalidError, "correct_A"):
+                row["correct_A"] = value
+                Sp.build_behavior_metrics(paired, 0.001)
+        del row["correct_A"]
+        with self.assertRaisesRegex(Sp.SupplementInvalidError, "correct_A"):
+            Sp.build_behavior_metrics(paired, 0.001)
+
+        groups = [dict(r) for r in self.groups]
+        del groups[0]["matches_old"]
+        with self.assertRaisesRegex(Sp.SupplementInvalidError, "matches_old"):
+            Sp.validate_behavior_measurements(self.cases, groups, self.paired, self.states)
+        outcome = _fake_outcome(self.cases[0])
+        del outcome["groups"]["A"]["eos_hit"]
+        with self.assertRaisesRegex(Sp.SupplementInvalidError, "eos_hit"):
+            Sp._behavior_case_rows(self.cases[0], outcome)
 
     def test_metrics_denominators_and_bidirectional(self):
         rows = Sp.build_behavior_metrics(self.metric_rows, 0.001)

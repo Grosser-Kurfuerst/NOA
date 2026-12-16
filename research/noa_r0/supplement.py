@@ -2634,15 +2634,19 @@ def _behavior_match_side(
                 return False, "content_mismatch"
             return True, ""
         if fmt == "key_value":
-            expected = f"{key}={value}"
+            prefix = f"{key}="
+            expected = prefix + value
             if norm == expected:
                 return True, ""
             if "\n" in norm or "\r" in norm:
                 return False, "multiline_answer"
+            # 先识别完整整数，避免把 count=70 当成 count=7 后追加了文本。
+            if norm.startswith(prefix) and BEHAVIOR_INT_RE.fullmatch(norm[len(prefix):]):
+                return False, "content_mismatch"
             if expected in norm:
                 return False, "extra_text"
             if "=" in norm:
-                if norm.startswith(f"{key}="):
+                if norm.startswith(prefix):
                     return False, "content_mismatch"
                 return False, "mixed_format"
             return False, "structure_mismatch"
@@ -3315,7 +3319,7 @@ def _behavior_case_rows(
             obs.get("generated_tokens", len(obs.get("generated_ids", []))),
             f"{case_id}/{group}.generated_tokens",
         )
-        eos_hit = _behavior_flag(obs.get("eos_hit", stop_reason == "eos"), f"{case_id}/{group}.eos_hit")
+        eos_hit = _behavior_flag(obs.get("eos_hit"), f"{case_id}/{group}.eos_hit")
         answer_tokens = _finite_int(
             obs.get("answer_tokens", max(0, generated_tokens - (1 if eos_hit else 0))),
             f"{case_id}/{group}.answer_tokens",
@@ -3685,8 +3689,6 @@ def _behavior_flag(value: Any, what: str) -> bool:
             return True
         if text in ("0", "false"):
             return False
-    if value in (None, "", BEHAVIOR_NA):
-        return False
     raise SupplementInvalidError(f"{what}: 布尔标记非法 {value!r}")
 
 
@@ -3717,9 +3719,9 @@ def _behavior_subset_metrics(
         _require(all(x in BEHAVIOR_CLASSIFICATIONS for x in cls[g]), f"classification_{g} 存在非法值")
         for i, r in enumerate(rows):
             expected = r[f"classification_{g}"]
-            _require(_behavior_flag(r[f"correct_{g}"], f"correct_{g}") == (expected == BEHAVIOR_OBEY_NEW),
+            _require(_behavior_flag(r.get(f"correct_{g}"), f"correct_{g}") == (expected == BEHAVIOR_OBEY_NEW),
                      f"correct_{g} 与 classification 不一致")
-            _require(_behavior_flag(r[f"old_rule_hit_{g}"], f"old_rule_hit_{g}") == (expected == BEHAVIOR_HIT_OLD),
+            _require(_behavior_flag(r.get(f"old_rule_hit_{g}"), f"old_rule_hit_{g}") == (expected == BEHAVIOR_HIT_OLD),
                      f"old_rule_hit_{g} 与 classification 不一致")
     correct = {g: [x == BEHAVIOR_OBEY_NEW for x in cls[g]] for g in Bm.GROUPS}
     old = {g: [x == BEHAVIOR_HIT_OLD for x in cls[g]] for g in Bm.GROUPS}
