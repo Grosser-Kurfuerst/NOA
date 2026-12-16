@@ -1,8 +1,8 @@
 # R0 加性诊断与两项补充实验
 
-**第 1 节共用指标已在 [R0-C](results/phase-c.md) 实测并验收。[D0](results/phase-d0.md) 已裁决跳过原型。** 第 2 节位置对照已通过独立验收，下一步准备第 3 节双向行为约束撤销。三批数据分开保存，补充实验只回答机制问题，不改变 B2/B3 或 D0。研究依据见[本轮观察](overview.md)。
+**[R0-C](results/phase-c.md)、[Position](results/supplement-position.md) 和 [Behavior](results/supplement-behavior.md) 均已通过独立验收。** 三批共用加性诊断，数据分开保存。补充实验不改变 B2/B3 或 [D0 跳过原型的裁决](results/phase-d0.md)。复核样本见[结果索引](results/README.md#r1-优先复核样本)。
 
-沿用 [A0](phase-a.md) 的本地开发与 AI 容器执行约定。路径相对于本地 `research/` 或容器本轮 `$RUN`。共用指标计入 C 的工作量。两项补充实验预计另需 1–2 天、150–350 行 Python（含测试），先计时最短和最长代表例再估机时。
+沿用 [A0](phase-a.md) 的本地开发与 AI 容器执行约定。路径相对于本地 `research/` 或容器本轮 `$RUN`。以下保留本轮的设计与验收要求，实际计时和独立验收记录见各结果页。
 
 ## 1. 三批共用的加性诊断
 
@@ -84,11 +84,11 @@ B2 将旧事实行 F 固定在待删块 X 开头，见 [research/noa_r0/cases.py
 
 ## 4. 运行与交接
 
-Position 已在 `noa_r0/supplement.py` 实现，测试见 `tests/test_supplement.py`。下列为两个批次的命令约定。只运行已实现且尚未执行的批次。`20261215T060127Z` 已完成 Position，不要重跑。
+两批均在 `noa_r0/supplement.py` 实现，测试见 `tests/test_supplement.py` 和 `tests/test_behavior.py`。下列命令仅供独立复跑参考。运行 `20261215T060127Z` 的两批结果已冻结，不要在该目录重跑。
 
 ```bash
 bash research/scripts/run.sh "${RUN_ID:?请设置 A1 的运行 ID}" <<'BASH'
-python -m unittest tests.test_diagnostics tests.test_supplement -v
+python -m unittest tests.test_diagnostics tests.test_supplement tests.test_behavior -v
 # 正式执行时只取消目标批次的注释
 # python -m noa_r0 supplement position --run "$RUN" --seed 42
 # python -m noa_r0 supplement behavior --run "$RUN" --seed 42

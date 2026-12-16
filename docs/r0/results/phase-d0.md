@@ -42,4 +42,4 @@
 
 独立验收发生在正式写出之后。本页记录验收结论，原始文件中的 `pending_independent_acceptance=true` 及报告的“待独立验收”标题保留交付时状态。`d/inputs.json` 中 `report.md` 的摘要对应追加 D0 前的 159,633 字节。在 `$RUN` 下执行 `head -c 159633 report.md | sha256sum` 应得到 `1b4ceda75a8996005d10cead36e2f989ed982b7c210998d6d6608ac091f851b9`。
 
-下一步按[补充实验方案](../supplement.md)分别验证旧事实位置与行为约束撤销。两批结果独立交给 R1，不回填本轮票数，不降低门槛。
+后续[旧事实位置](supplement-position.md)与[行为约束撤销](supplement-behavior.md)两批结果已独立验收，交给 R1 复核，不回填本轮票数，不降低门槛。
