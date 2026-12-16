@@ -202,6 +202,7 @@ def score_c_case(
             "c_stale_normalized": stale_res["stale_normalized"],
             "c_stale_value": stale_res["stale_value"],
             "eos_hit": bool(row["eos_hit"]),
+            "stop_reason": stop,
             "correct": bool(gold_res["correct"]),
             "raw_text": text,
             "answer_type": answer_type,
@@ -423,7 +424,14 @@ def build_scored_outputs(
         cid = str(row["case_id"])
         group = str(row["group"])
         out = dict(row)
+        raw = raw_rows[cid]
         kind = scoring_kind[cid]
+        out["source_batch"] = row.get("_source_batch", "")
+        out["family"] = raw.get("family") or (raw.get("source") or {}).get("family", "")
+        out["direction"] = raw.get("direction") or (raw.get("source") or {}).get("direction", "")
+        out["delta"] = raw.get("delta")
+        out["d"] = raw.get("d")
+        out["position"] = raw.get("position", "")
         out["scoring_applicable"] = kind != "probe"
         out["scoring_kind"] = kind
         if kind == "behavior":
