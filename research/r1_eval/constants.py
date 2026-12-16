@@ -1,0 +1,134 @@
+"""Frozen R1-1B definitions used by the offline evaluator."""
+
+from __future__ import annotations
+
+from typing import Dict, Tuple
+
+EXPECTED_YUUKA_COMMIT = "8d76d5e236da3934d12b7eb197acf0868c4eacf4"
+EXPECTED_TOTAL_BUDGET_SECONDS = 36000
+EXPECTED_KV_FORMAT = "f16"
+EXPECTED_SEED = 42
+EXPECTED_MAX_NEW_TOKENS = 32
+
+ALLOWED_SOURCE_RELS: Tuple[str, ...] = (
+    "b/matrix/cases.jsonl",
+    "b/distance/cases.jsonl",
+    "supplement/position/cases.jsonl",
+    "supplement/behavior/cases.jsonl",
+    "c/explore.jsonl",
+)
+
+BATCH_SPECS: Tuple[Dict[str, object], ...] = (
+    {
+        "name": "run-matrix",
+        "source": "b/matrix/cases.jsonl",
+        "mode": "probe",
+        "case_ids": (
+            "m04-RETRACT-dx64-p128",
+            "m04-RETRACT-dx256-p128",
+            "m04-RETRACT-dx1024-p128",
+        ),
+    },
+    {
+        "name": "run-distance",
+        "source": "b/distance/cases.jsonl",
+        "mode": "probe",
+        "case_ids": (
+            "dist-t00-RETRACT-d0",
+            "dist-t00-RETRACT-d64",
+            "dist-t00-RETRACT-d1024",
+            "dist-t00-EVICT-d64",
+        ),
+    },
+    {
+        "name": "run-position",
+        "source": "supplement/position/cases.jsonl",
+        "mode": "probe",
+        "case_ids": (
+            "pos-t19-p128-long_near",
+            "pos-t19-p128-long_far",
+        ),
+    },
+    {
+        "name": "run-behavior",
+        "source": "supplement/behavior/cases.jsonl",
+        "mode": "generate",
+        "case_ids": (
+            "bh00-en_to_zh-d256",
+            "bh00-zh_to_en-d256",
+            "bh06-bare_to_json-d256",
+            "bh06-json_to_bare-d256",
+            "bh08-number_to_kv-d256",
+            "bh08-kv_to_number-d256",
+        ),
+    },
+    {
+        "name": "run-c",
+        "source": "c/explore.jsonl",
+        "mode": "generate",
+        "case_ids": (
+            "c-b7dbcd97f43c8734",
+            "c-285531f1a59bcb6d",
+        ),
+    },
+)
+
+EXPECTED_CASE_IDS: Tuple[str, ...] = tuple(
+    cid for batch in BATCH_SPECS for cid in batch["case_ids"]  # type: ignore[union-attr]
+)
+
+EXPECTED_KIND_COUNTS = {"RETRACT": 9, "EVICT": 2, "BEHAVIOR": 6}
+EXPECTED_COUNTS = {
+    "tasks": 8,
+    "cases": 17,
+    "group_rows": 68,
+    "paired_rows": 17,
+    "state_rows": 13464,
+    "logit_files": 68,
+    "probe_cases": 9,
+    "generate_cases": 8,
+    "generated_group_rows": 32,
+    "state_rows_per_case": 792,
+    "gdn_rows_per_case": 768,
+    "conv_rows_per_case": 24,
+}
+TOP_HEADS = 39
+GDN_HEADS_PER_CASE = 768
+RECURRENT_LAYERS = 24
+GDN_HEADS_PER_LAYER = 32
+R0_HEAD_DOC_12_6 = (12, 6)
+R0_HEAD_DOC_24_1 = (24, 1)
+
+R0_COMPARISON_FILES = {
+    "d0_heads": "d/h_heads.csv",
+    "behavior_states": "supplement/behavior/states.csv",
+    "behavior_cases": "supplement/behavior/cases.jsonl",
+}
+
+R0_BASELINE_PAIRED = {
+    "b/matrix/paired.csv",
+    "b/distance/paired.csv",
+    "supplement/position/paired.csv",
+    "supplement/behavior/paired.csv",
+    "c/paired.csv",
+}
+R0_BASELINE_GROUPS = {
+    "b/matrix/groups.jsonl",
+    "b/distance/groups.jsonl",
+    "supplement/position/groups.jsonl",
+    "supplement/behavior/groups.jsonl",
+    "c/groups.jsonl",
+}
+
+EXPECTED_BEHAVIOR_CASES = (
+    "bh00-en_to_zh-d256",
+    "bh00-zh_to_en-d256",
+    "bh06-bare_to_json-d256",
+    "bh06-json_to_bare-d256",
+    "bh08-number_to_kv-d256",
+    "bh08-kv_to_number-d256",
+)
+EXPECTED_C_CASES = (
+    "c-b7dbcd97f43c8734",
+    "c-285531f1a59bcb6d",
+)
