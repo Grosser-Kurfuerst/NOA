@@ -10,6 +10,7 @@ import statistics
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from noa_r0 import cases as Bc
 from noa_r0 import measure as Bm
@@ -258,6 +259,53 @@ class TestPositionCases(unittest.TestCase):
         cls.json_cases = [Sp.to_position_json_ready(c) for c in cls.cases]
         cls.by_id = {c["case_id"]: c for c in cls.json_cases}
         cls.b2_by_id = {c["case_id"]: c for c in cls.b2}
+
+    def test_failed_gates_keep_frozen_inputs_and_record_status(self):
+        for stage, expected, error in (
+            ("smoke", "invalid", Sp.SupplementInvalidError),
+            ("budget", "blocked", Sp.SupplementBlockedError),
+        ):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                run = Path(tmp)
+                out = run / "supplement" / "position"
+                (run / "report.md").write_text("history\n")
+                U.write_jsonl(run / "b/matrix/cases.jsonl", self.b2)
+                pre = {"config_path": "unused", "manifest": {"seed": 42}}
+                smoke = {"pass": stage != "smoke", "cases": [{"elapsed_s": 1.0}],
+                         "short_case_seconds": 1.0, "long_case_seconds": 2.0,
+                         "estimated_full_seconds": 88.0}
+                budget = {"fits_budget": False, "remaining_hours": 0, "estimated_full_hours": 1}
+                with (
+                    patch.multiple(Bm, preflight_a=Mock(return_value=pre), validate_b2=Mock(),
+                                   validate_b1=Mock(return_value={"tau_kl": 0.001}),
+                                   _read_csv_dicts=Mock(return_value=_selection_rows())),
+                    patch.object(Sp.ModelConfig, "load"),
+                    patch.multiple(Sp.R, load=Mock(return_value=(None, self.tok)),
+                                   describe=Mock(), rope_spec=Mock()),
+                    patch.object(Sp, "build_position_manifest", return_value={"seed": 42}),
+                    patch.object(Sp, "run_position_smoke", return_value=smoke),
+                    patch.object(Sp, "_read_position_budget", return_value=budget) as check_budget,
+                    patch.object(Sp, "_execute_position_case") as measure,
+                    self.assertRaises(error),
+                ):
+                    Sp.run_position(tmp, str(fixtures.RESEARCH_ROOT))
+                measure.assert_not_called()
+                self.assertEqual(check_budget.called, stage == "budget")
+                status = U.read_json(out / "status.json")
+                self.assertEqual(status["stage"], stage)
+                self.assertEqual(status["status"], expected)
+                self.assertEqual(status["measurement_status"], expected)
+                self.assertEqual(status["report_status"], "not_started")
+                self.assertTrue(status["failures"])
+                self.assertEqual(status["smoke"], smoke)
+                if stage == "budget":
+                    self.assertEqual(status["budget"], budget)
+                self.assertEqual((run / "report.md").read_text(), "history\n")
+                before = {p.name: U.sha256_file(p) for p in out.iterdir()}
+                self.assertEqual(set(before), {"cases.jsonl", "manifest.json", "status.json"})
+                with self.assertRaisesRegex(Sp.SupplementError, "拒绝覆盖"):
+                    Sp.run_position(tmp, str(fixtures.RESEARCH_ROOT))
+                self.assertEqual(before, {p.name: U.sha256_file(p) for p in out.iterdir()})
 
     def test_real_tokenizer_55_cases_boundaries(self):
         self.assertEqual(len(self.json_cases), 55)
@@ -614,9 +662,17 @@ class TestPositionReportAndGuard(unittest.TestCase):
                 "cases": [{
                     "case_id": "pos-t04-p128-short_near", "label": "short_delta256",
                     "delta": 256, "elapsed_s": 1.0, "pass": True,
-                    "diagnostics": {"kv_restore_delta": 0.01},
+                    "kl": {"A": 0.0, "B": 0.07, "C": 0.2550972104072571, "D": 0.012518968433141708},
+                    "diagnostics": {"kl_A_to_add": 0.02, "kl_D_to_add": 0.01},
+                }, {
+                    "case_id": "pos-t04-p128-long_original_start", "label": "long_delta1024_endpoint",
+                    "delta": 1024, "elapsed_s": 2.0, "pass": True,
+                    "kl": {"A": 0.0, "B": 0.06, "C": 0.004970324691385031, "D": 0.050562772899866104},
+                    "diagnostics": {"kl_A_to_add": 0.08, "kl_D_to_add": 0.002},
                 }]
             },
+            "endpoint_consistency": endpoint_records,
+            "failures": [],
             "budget": {
                 "estimated_full_seconds": 100.0,
                 "estimated_full_hours": 100.0 / 3600.0,
@@ -657,10 +713,69 @@ class TestPositionReportAndGuard(unittest.TestCase):
             self.assertEqual(info["new_sha256"], U.sha256_file(run / "report.md"))
             self.assertIn("### 6. 第五格与原 B2 端点一致性", new_text)
             self.assertIn("### 9. 产物与哈希", new_text)
+            self.assertIn("G=-0.24257824。", new_text)
+            self.assertIn("G=0.04559245。", new_text)
+            self.assertNotIn("G=。", new_text)
             # 再次调用必须拒绝，且报告保持不变
             with self.assertRaises(Sp.SupplementInvalidError):
                 Sp.append_position_report(run, manifest, status, summary, [rec])
             self.assertEqual(new_text, (run / "report.md").read_text(encoding="utf-8"))
+
+    def test_report_failure_does_not_publish_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            report = run / "report.md"
+            report.write_text("history\n")
+            path = run / "supplement/position/status.json"
+            summary = Sp.build_position_metrics(_metrics_paired_rows(), 0.001)
+            manifest, status = self._manifest_and_status(run, summary, [])
+
+            def fail_format(*args):
+                pending = U.read_json(path)
+                self.assertEqual(pending["status"], "pending")
+                self.assertEqual(pending["report_status"], "pending")
+                raise KeyError("paired_rows")
+
+            with (
+                patch.object(Sp, "_measure_position", return_value=(manifest, status, summary)),
+                patch.object(Sp, "_format_position_report", side_effect=fail_format),
+                self.assertRaisesRegex(KeyError, "paired_rows"),
+            ):
+                Sp.run_position(tmp, str(fixtures.RESEARCH_ROOT))
+            failed = U.read_json(path)
+            self.assertEqual(failed["status"], "invalid")
+            self.assertEqual(failed["measurement_status"], "pass")
+            self.assertEqual(failed["report_status"], "failed")
+            self.assertIn("paired_rows", failed["failures"][0])
+            self.assertEqual(failed["artifacts"], status["artifacts"])
+            self.assertEqual(report.read_text(), "history\n")
+
+    def test_missing_upstream_input_blocks_before_freeze(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(Bm.PreflightError):
+                Sp.run_position(tmp, str(fixtures.RESEARCH_ROOT))
+            out = Path(tmp) / "supplement/position"
+            status = U.read_json(out / "status.json")
+            self.assertEqual(status["status"], "blocked")
+            self.assertEqual(status["stage"], "preflight")
+            self.assertIn("a/status.json", status["failures"][0])
+            self.assertFalse((out / "cases.jsonl").exists())
+
+    def test_report_references_final_status_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            report = run / "report.md"
+            report.write_text("history\n")
+            summary = Sp.build_position_metrics(_metrics_paired_rows(), 0.001)
+            manifest, status = self._manifest_and_status(run, summary, [])
+            with patch.object(Sp, "_measure_position", return_value=(manifest, status, summary)):
+                self.assertEqual(Sp.run_position(tmp, str(fixtures.RESEARCH_ROOT)), 0)
+            path = run / "supplement/position/status.json"
+            final = U.read_json(path)
+            self.assertEqual(final["status"], "pass")
+            self.assertEqual(final["measurement_status"], "pass")
+            self.assertEqual(final["report_status"], "complete")
+            self.assertIn(U.sha256_file(path), report.read_text())
 
     def test_report_precheck_rejects_existing_heading(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -669,7 +784,7 @@ class TestPositionReportAndGuard(unittest.TestCase):
             with self.assertRaises(Sp.SupplementInvalidError):
                 Sp._report_precheck(run)
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(Sp.SupplementInvalidError):
+            with self.assertRaises(Sp.SupplementBlockedError):
                 Sp._report_precheck(Path(tmp))
 
     def test_append_rejects_changed_report(self):
@@ -702,4 +817,3 @@ class TestPositionReportAndGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import statistics
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -1156,7 +1157,8 @@ def _read_position_budget(run: Path, estimated_seconds: float, smoke_seconds: fl
         ("c", "c/status.json"),
     ):
         path = run / rel
-        _require(path.exists(), f"预算所需历史状态缺失：{rel}")
+        if not path.is_file():
+            raise SupplementBlockedError(f"预算所需历史状态缺失：{rel}")
         statuses[key] = U.read_json(path)
     return assess_position_budget(
         statuses["a"], statuses["b1"], statuses["b2"], statuses["b3"], statuses["c"],
@@ -1166,7 +1168,8 @@ def _read_position_budget(run: Path, estimated_seconds: float, smoke_seconds: fl
 
 def _report_precheck(run: Path) -> Dict[str, Any]:
     path = run / "report.md"
-    _require(path.exists(), "缺少 report.md")
+    if not path.is_file():
+        raise SupplementBlockedError("缺少 report.md")
     data = path.read_bytes()
     _require(bool(data.strip()), "report.md 为空")
     old_text = data.decode("utf-8")
@@ -1199,7 +1202,8 @@ def _position_input_hashes(run: Path) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for rel in rels:
         path = run / rel
-        _require(path.exists(), f"历史输入缺失：{rel}")
+        if not path.is_file():
+            raise SupplementBlockedError(f"历史输入缺失：{rel}")
         out[rel] = U.sha256_file(path)
     return out
 
@@ -1680,10 +1684,11 @@ def _format_position_report(
     lines.append("")
     smoke = status.get("smoke") or {}
     for row in smoke.get("cases", []):
+        g = Diag.kv_restore_delta(row["kl"]["D"], row["kl"]["C"])
         lines.append(
             f"- 代表例 `{row['case_id']}`（{row['label']}，Δ={row['delta']}）："
             f"运行 {row['elapsed_s']:.6f}s，检查通过={row['pass']}，"
-            f"G={_fmt(row['diagnostics'].get('kv_restore_delta'))}。"
+            f"G={g:.8f}。"
         )
     budget = status.get("budget") or {}
     lines.append(
@@ -1693,7 +1698,7 @@ def _format_position_report(
         f"历史剩余 {budget.get('remaining_hours', 0):.4f}h；预算足够={budget.get('fits_budget')}。"
     )
     lines.append(
-        f"- 正式批量墙钟：{status.get('batch_seconds', 0):.3f}s；本次命令总墙钟：{status.get('wall_seconds', 0):.3f}s；"
+        f"- 正式批量用时 {status.get('batch_seconds', 0):.3f}s，至测量状态汇总用时 {status.get('wall_seconds', 0):.3f}s。"
         "未执行完整答案生成、未使用 GPU 预算外额外模型批次。"
     )
     lines.append("")
@@ -1740,6 +1745,8 @@ def append_position_report(
     status: Mapping[str, Any],
     summary: Mapping[str, Any],
     endpoint_records: Sequence[Mapping[str, Any]],
+    *,
+    status_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     path = run / "report.md"
     _require(path.exists(), "追加报告时 report.md 不存在")
@@ -1751,7 +1758,8 @@ def append_position_report(
     )
     old_text = old.decode("utf-8")
     _require(REPORT_HEADING not in old_text, f"report.md 已存在目标章节标题：{REPORT_HEADING}")
-    status_path = run / "supplement" / "position" / "status.json"
+    if status_path is None:
+        status_path = run / "supplement" / "position" / "status.json"
     _require(status_path.exists(), "追加报告时 status.json 不存在")
     status_for_report = dict(status)
     artifacts = dict(status.get("artifacts") or {})
@@ -1761,18 +1769,20 @@ def append_position_report(
     sep = "\n" if old.endswith(b"\n") else "\n\n"
     addition = (sep + body.rstrip() + "\n").encode("utf-8")
     new = old + addition
-    _require(new.startswith(old), "追加报告未保留历史前缀")
-    with open(path, "wb") as f:
-        f.write(new)
-    check = path.read_bytes()
-    _require(check.startswith(old), "报告写入后历史前缀发生变化")
-    new_sha = U.sha256_file(path)
+    with tempfile.TemporaryDirectory(dir=run) as tmp:
+        draft = Path(tmp) / path.name
+        draft.write_bytes(new)
+        draft.chmod(path.stat().st_mode & 0o777)
+        _require(draft.read_bytes() == new, "报告写入不完整")
+        new_sha = U.sha256_file(draft)
+        _require(path.read_bytes() == old, "生成报告期间历史内容发生变化")
+        draft.replace(path)
     return {
         "path": "report.md",
         "old_sha256": old_sha,
         "new_sha256": new_sha,
         "old_bytes": len(old),
-        "new_bytes": len(check),
+        "new_bytes": len(new),
         "old_lines": len(old_text.splitlines()),
         "new_lines": len(new.decode("utf-8").splitlines()),
         "heading": REPORT_HEADING,
@@ -1786,6 +1796,7 @@ def run_position(run_dir: str, research_root: str, seed: int = DEFAULT_SEED) -> 
     started = time.perf_counter()
     run = Path(run_dir).resolve()
     root = Path(research_root).resolve()
+    _require(run.is_dir(), f"运行目录不存在：{run}")
     out = run / "supplement" / "position"
     if out.exists() and any(out.iterdir()):
         existing = [n for n in OUTPUT_FILES if (out / n).exists()]
@@ -1793,6 +1804,66 @@ def run_position(run_dir: str, research_root: str, seed: int = DEFAULT_SEED) -> 
             f"输出目录非空，拒绝覆盖/混写：{out} -> {existing or sorted(p.name for p in out.iterdir())}"
         )
 
+    status_path = out / "status.json"
+    progress = {
+        "stage": "preflight", "version": SUPPLEMENT_VERSION, "batch": BATCH,
+        "run_id": run.name, "seed": seed,
+    }
+    try:
+        manifest, status, summary = _measure_position(run, root, out, seed, started, progress)
+    except Exception as exc:
+        # A/B 前置校验未通过时，Position 缺少可用的上游输入。
+        blocked = isinstance(exc, (SupplementBlockedError, FileNotFoundError)) or (
+            progress["stage"] == "preflight" and isinstance(exc, Bm.PreflightError)
+        )
+        failure = "blocked" if blocked else "invalid"
+        U.write_json(status_path, {
+            **progress, "status": failure, "measurement_status": failure,
+            "report_status": "not_started", "failures": [f"{type(exc).__name__}: {exc}"],
+            "wall_seconds": time.perf_counter() - started, "written_utc": _utc_now(),
+        })
+        raise
+
+    status["measurement_status"] = status["status"]
+    if status["status"] != "pass":
+        U.write_json(status_path, {**status, "report_status": "not_started"})
+        print(f"POSITION_FAILURES: {status['failures']}", flush=True)
+        return 1
+
+    # 报告引用最终 status.json 的哈希。先暂存同一份字节，报告成功后再发布 pass。
+    U.write_json(status_path, {**status, "status": "pending", "report_status": "pending"})
+    status["report_status"] = "complete"
+    try:
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            final = Path(tmp) / "status.json"
+            U.write_json(final, status)
+            info = append_position_report(
+                run, manifest, status, summary, status["endpoint_consistency"], status_path=final
+            )
+            final.replace(status_path)
+    except Exception as exc:
+        U.write_json(status_path, {
+            **status, "status": "invalid", "stage": "report", "report_status": "failed",
+            "failures": [f"{type(exc).__name__}: {exc}"], "written_utc": _utc_now(),
+        })
+        raise
+    print(
+        f"REPORT: appended heading={REPORT_HEADING!r} old_sha256={info['old_sha256']} "
+        f"new_sha256={info['new_sha256']} bytes={info['new_bytes']}",
+        flush=True,
+    )
+    counts = status["counts"]
+    print(
+        f"POSITION: status=pass cases={counts['actual_cases']} groups={counts['actual_group_records']} "
+        f"pairs={counts['actual_paired_rows']} endpoint_consistent=True wall_s={status['wall_seconds']:.3f}",
+        flush=True,
+    )
+    return 0
+
+
+def _measure_position(
+    run: Path, root: Path, out: Path, seed: int, started: float, progress: Dict[str, Any],
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     pre = Bm.preflight_a(run, root)
     noise = Bm.validate_b1(run, root, pre)
     b2_status = Bm.validate_b2(run, root, pre, noise)
@@ -1811,6 +1882,7 @@ def run_position(run_dir: str, research_root: str, seed: int = DEFAULT_SEED) -> 
     info = R.describe(model, tok, cfg)
     rope = R.rope_spec(model)
 
+    progress["stage"] = "freeze"
     cases = build_position_cases(tok, b2_cases, seed=seed)
     cases_json = [to_position_json_ready(c) for c in cases]
     validate_position_cases_structure(cases_json)
@@ -1824,10 +1896,12 @@ def run_position(run_dir: str, research_root: str, seed: int = DEFAULT_SEED) -> 
     U.write_json(out / "manifest.json", manifest)
     manifest_sha = U.sha256_file(out / "manifest.json")
 
+    progress["stage"] = "smoke"
     smoke_corrections: List[Dict[str, Any]] = []
     smoke = run_position_smoke(
         model, cases_json, rope, info, b2_paired, tau_kl, smoke_corrections
     )
+    progress["smoke"] = smoke
     print(
         f"SMOKE: pass={smoke['pass']} short_s={smoke['short_case_seconds']:.6f} "
         f"long_s={smoke['long_case_seconds']:.6f} "
@@ -1835,8 +1909,10 @@ def run_position(run_dir: str, research_root: str, seed: int = DEFAULT_SEED) -> 
         flush=True,
     )
     _require(smoke["pass"], "代表样本冒烟或原 B2 端点一致性检查失败")
+    progress["stage"] = "budget"
     smoke_seconds = sum(float(r["elapsed_s"]) for r in smoke["cases"])
     budget = _read_position_budget(run, smoke["estimated_full_seconds"], smoke_seconds)
+    progress["budget"] = budget
     print(
         f"BUDGET: remaining_hours={budget['remaining_hours']:.4f} "
         f"estimated_full_hours={budget['estimated_full_hours']:.4f} "
@@ -1848,6 +1924,7 @@ def run_position(run_dir: str, research_root: str, seed: int = DEFAULT_SEED) -> 
             f"预算不足：剩余 {budget['remaining_hours']:.4f}h < 估计 {budget['estimated_full_hours']:.4f}h"
         )
 
+    progress["stage"] = "measurement"
     group_rows: List[Dict[str, Any]] = []
     paired_rows: List[Dict[str, Any]] = []
     corrections: List[Dict[str, Any]] = []
@@ -1971,25 +2048,4 @@ def run_position(run_dir: str, research_root: str, seed: int = DEFAULT_SEED) -> 
         "wall_seconds": time.perf_counter() - started,
         "written_utc": _utc_now(),
     }
-    U.write_json(out / "status.json", status)
-    report_info = None
-    if status_name == "pass":
-        report_info = append_position_report(run, manifest, status, summary, endpoint_records)
-        print(
-            f"REPORT: appended heading={REPORT_HEADING!r} old_sha256={report_info['old_sha256']} "
-            f"new_sha256={report_info['new_sha256']} bytes={report_info['new_bytes']}",
-            flush=True,
-        )
-    print(
-        f"POSITION: status={status_name} cases={len(cases_json)} groups={len(group_rows)} "
-        f"pairs={len(paired_rows)} endpoint_consistent={endpoint_ok} wall_s={status['wall_seconds']:.3f}",
-        flush=True,
-    )
-    if status_name != "pass":
-        print(f"POSITION_FAILURES: {failures}", flush=True)
-        return 1
-    return 0
-
-
-
-
+    return manifest, status, summary

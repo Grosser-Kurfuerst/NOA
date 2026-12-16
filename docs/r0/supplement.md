@@ -1,6 +1,6 @@
 # R0 加性诊断与两项补充实验
 
-**第 1 节共用指标已在 [R0-C](results/phase-c.md) 实测并验收。[D0](results/phase-d0.md) 已裁决跳过原型。** 第 2、3 节待执行，先做位置对照，再做约束撤销。三批数据分开保存，补充实验只回答机制问题，不改变 B2/B3 或 D0。研究依据见[本轮观察](overview.md)。
+**第 1 节共用指标已在 [R0-C](results/phase-c.md) 实测并验收。[D0](results/phase-d0.md) 已裁决跳过原型。** 第 2 节位置对照已通过独立验收，下一步准备第 3 节双向行为约束撤销。三批数据分开保存，补充实验只回答机制问题，不改变 B2/B3 或 D0。研究依据见[本轮观察](overview.md)。
 
 沿用 [A0](phase-a.md) 的本地开发与 AI 容器执行约定。路径相对于本地 `research/` 或容器本轮 `$RUN`。共用指标计入 C 的工作量。两项补充实验预计另需 1–2 天、150–350 行 Python（含测试），先计时最短和最长代表例再估机时。
 
@@ -62,7 +62,7 @@ B2 将旧事实行 F 固定在待删块 X 开头，见 [research/noa_r0/cases.py
 ### 构造、比较与验收
 
 1. 使用 `Filler.neutral_line`（[research/noa_r0/cases.py:287](../../research/noa_r0/cases.py#L287)） 生成恰好 32 Token 的行 N。令 U 为从 `NEUTRAL_SHORT` 补到 `256−192−len(F)` Token 的中性片段。前四格的 X 依次拼接 `N×((Δ−256)/32) + U + N×(6−dist/32) + F + N×(dist/32)`。同长度只移动 F，固定 dist 时只在 X 开头增加中性行。乘数为整行重复次数，拼接后必须重新整串分词。
-2. 按 [B2 边界检查](phase-b.md) 核对两条历史，确保 F 仅出现一次、起止索引和 dist 正确、当前事实在 S 开头、同组 P/S/Q 逐 Token 相同。保存 `pair_id, cell, delta, dist, fact_start, fact_end, d`，F 的索引相对 X，采用零基半开区间。第五格再逐项核对原 B2 四段 ID。**2026-12-15 仅用本轮真实分词器核对过上述 55 例的长度与拼接边界，尚无新增推理结果。**
+2. 按 [B2 边界检查](phase-b.md) 核对两条历史，确保 F 仅出现一次、起止索引和 dist 正确、当前事实在 S 开头、同组 P/S/Q 逐 Token 相同。保存 `pair_id, cell, delta, dist, fact_start, fact_end, d`，F 的索引相对 X，采用零基半开区间。第五格再逐项核对原 B2 四段 ID。
 3. 每格运行四组和第 1 节指标。主读数为 `G = E_D − E_C`，逐组列出固定 Δ 的 `G远−G近`、固定 dist 的 `G长−G短`，以及 `(G长远−G长近)−(G短远−G短近)`。报告原值和方向，检查同组是否同时存在 `G > τKL` 和 `G < −τKL`。前四格和加入第五格后的反转数分开列。第五格与原 B2 同例核对 A/B/C/D 首选 Token、KL 和 G 的方向，差异逐例记录并排查。第五格的填充文本来自原 B2，和前四格可能不同。原三档只作历史参照，不混入新矩阵。
 4. 默认共 **9 个基础任务、11 个配对组、55 例、220 条组记录**。每组恰有四个正交单元和一个长距端点。按基础任务汇总时合并同一任务的位置变体，单列入选反例与对照。缺格、重复、边界错位、混入其他任务或用第五格参与正交统计，验收失败。
 
@@ -84,16 +84,19 @@ B2 将旧事实行 F 固定在待删块 X 开头，见 [research/noa_r0/cases.py
 
 ## 4. 运行与交接
 
-计划在 `noa_r0/supplement.py` 实现两类生成与汇总，在 `__main__.py` 注册 `supplement`，新增 `tests/test_supplement.py`。下列为实现后的命令约定。先在 C 开始前通过诊断测试，C 与 D0 交接后再运行两项补充实验。
+Position 已在 `noa_r0/supplement.py` 实现，测试见 `tests/test_supplement.py`。下列为两个批次的命令约定。只运行已实现且尚未执行的批次。`20261215T060127Z` 已完成 Position，不要重跑。
 
 ```bash
 bash research/scripts/run.sh "${RUN_ID:?请设置 A1 的运行 ID}" <<'BASH'
 python -m unittest tests.test_diagnostics tests.test_supplement -v
-python -m noa_r0 supplement position --run "$RUN" --seed 42
-python -m noa_r0 supplement behavior --run "$RUN" --seed 42
+# 正式执行时只取消目标批次的注释
+# python -m noa_r0 supplement position --run "$RUN" --seed 42
+# python -m noa_r0 supplement behavior --run "$RUN" --seed 42
 BASH
 ```
 
 输出分置 `$RUN/supplement/position/` 和 `$RUN/supplement/behavior/`。各自先冻结 `cases.jsonl` 和 `manifest.json`，记录样本定义、模型与分词器、源码与输入哈希、评分规则和参数。再写 `groups.jsonl`、`paired.csv`、`metrics.csv`、`status.json`，在 `$RUN/report.md` 单列章节。每例均有 A/B/C/D 和一行配对，报告均可由逐例记录复算。严禁读取 C 的留出预测或覆盖已有批次。
 
 计数、配对、数值、评分和来源校验通过才标记 `pass`。未复现假设仍可通过验收。结构或计算错误记 `invalid`，修复并隔离无效结果。预算或输入不足记 `blocked`，列出遗漏，不能包装成负结果。将实际样本、条件、支持例、反例、对照及缺口随 [R0 交接](overview.md) 送 R1，到此停止扩展 Python 预研。
+
+Position 新批次的 `status.json` 分列 `measurement_status` 和 `report_status`。冒烟失败记 `invalid`，预算不足记 `blocked`，均保存失败步骤与原因并退出。测量通过后，总状态先记 `pending`，报告追加成功后才记 `pass`。报告失败保留测量结果，标记 `report_status=failed`，不得覆盖原批次。旧批次保留原始状态和哈希，报告勘误只追加。冒烟样本的 G 由该例 `kl.D − kl.C` 计算。
