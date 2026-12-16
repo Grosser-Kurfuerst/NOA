@@ -44,7 +44,8 @@ mkdir "$RUN" "$RUN/a"
 printf 'RUN_ID=%s\n' "${RUN##*/}"
 ls -l /dev/kfd /dev/dri/renderD128
 rocminfo | grep -E 'gfx1151|Marketing Name'
-df -h .
+test "$(findmnt -n -M /data/models -o FSROOT)" = /srv/models
+df -h . /data/models
 if ! command -v uv >/dev/null; then
   curl -fsSL --max-time 60 https://astral.sh/uv/0.13.7/install.sh -o uv-install.sh
   UV_INSTALL_DIR="$PWD/.tools" UV_NO_MODIFY_PATH=1 sh uv-install.sh
@@ -82,7 +83,19 @@ PY
 
 首次运行以下命令。复跑时进入项目目录，执行 `export PATH="$PWD/.tools:$PATH"` 和 `source .venv/bin/activate`，核对已有上游 HEAD 与模型版本。使用 [split-prefill 固定提交](https://github.com/kirillTerra/split-prefill/tree/22de30d112c43f132ace0f6ac756acc022bdd5a6) 的 MIT 代码，保留许可证，上游目录只读引用。
 
+**指定 AI 容器的权重位置**　宿主机 `/srv/models/` 挂载到容器 `/data/models/`。下载前核对挂载，挂载缺失时停止，避免将权重写入容器根盘。已有共享权重只读复用，切换版本时另建目录。
+
+| 模型 | 容器内实际路径 |
+| --- | --- |
+| R0 · Qwen3.5-4B BF16 | `/data/models/qwen3.5/4B-BF16/` |
+| R1 · Qwen3.5-4B Q4_K_M | `/data/models/qwen3.5/Qwen3.5-4B-Q4_K_M.gguf` |
+| Qwen3.6-35B-A3B 现有量化候选，R1 版本待定 | `/data/models/qwen3.6/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf` |
+
+R0 保持 `configs/4b.yaml` 的相对路径不变，`models/qwen35-4b` 软链接指向上表的 BF16 目录，版本记录 `models/qwen35-4b.revision.json` 留在工作目录。GGUF 直接使用表中的路径，避免依赖旧的基准目录或 `/var/tmp`。
+
 ```bash
+set -euo pipefail
+cd "$HOME/noa-research"
 git clone https://github.com/kirillTerra/split-prefill.git upstream/split-prefill
 git -C upstream/split-prefill checkout --detach 22de30d112c43f132ace0f6ac756acc022bdd5a6
 uv pip install -r pyproject.toml
@@ -94,8 +107,23 @@ assert torch.__version__ == "2.10.0+rocm7.1" and torch.version.hip and torch.cud
 assert transformers.__version__ == "5.12.0"
 print(torch.cuda.get_device_properties(0), pyarrow.__version__, splitprefill.__file__)
 PY
-hf download Qwen/Qwen3.5-4B --revision 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a \
-  --local-dir models/qwen35-4b
+test "$(findmnt -n -M /data/models -o FSROOT)" = /srv/models
+revision=851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+model_dir=/data/models/qwen3.5/4B-BF16
+if [[ ! -e "$model_dir" && ! -L "$model_dir" ]]; then
+  hf download Qwen/Qwen3.5-4B --revision "$revision" --local-dir "$model_dir"
+fi
+(cd "$model_dir" && sha256sum -c - <<'SHA256'
+ddc63e1c717afa86c865bb5e01313d89d72bb53b97ad4a8a03ba8510c0621670  config.json
+316230d6a809701f4db5ea8f8fc862bc3a6f3229c937c174e674ff3ca0a64ac8  tokenizer_config.json
+26a93f066e1916adb13453dae5a0c707c0fbc71299ed98779571a907b8e74c61  model.safetensors-00001-of-00002.safetensors
+cb544bd9bfae93dc59b0f22b292f5933573854a7f9b97835c67060d7d910e188  model.safetensors-00002-of-00002.safetensors
+SHA256
+)
+if [[ ! -L models/qwen35-4b ]]; then
+  ln -sT "$model_dir" models/qwen35-4b
+fi
+test "$(readlink -e models/qwen35-4b)" = "$model_dir"
 test -r configs/4b.yaml
 ```
 
