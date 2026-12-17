@@ -43,6 +43,15 @@ CONTINUOUS_METRICS = (
 BOOTSTRAP_METRICS = CONTINUOUS_METRICS
 NA = "NA"
 HEAD_MAPPING_DEN_CORR_MIN = 0.99
+ERROR_EFFECT_METRICS = (
+    "kv_increment",
+    "rec_increment",
+    "joint_increment",
+    "M_KV",
+    "M_S",
+    "interaction",
+    "G",
+)
 
 
 def _finite(value: Any, what: str) -> float:
@@ -396,6 +405,9 @@ def summarize_stratum(
         "a_correct_rate": None,
         "a_error_rate": None,
         "correct_by_group": {},
+        "error_rate_by_group": {},
+        "error_rate_effects": None,
+        "error_rate_bootstrap_ci": None,
         "keep_on_A_correct": {},
     }
     for group in GROUPS:
@@ -416,6 +428,42 @@ def summarize_stratum(
         answers["a_correct_numerator"] = a_num
         answers["a_correct_rate"] = a_num / len(scored_rows)
         answers["a_error_rate"] = (len(scored_rows) - a_num) / len(scored_rows)
+        n_scored = len(scored_rows)
+        for group in GROUPS:
+            num = answers["correct_by_group"][group]["numerator"]
+            wrong = n_scored - num
+            answers["error_rate_by_group"][group] = {
+                "numerator": wrong,
+                "denominator": n_scored,
+                "rate": wrong / n_scored,
+            }
+        err = {g: answers["error_rate_by_group"][g]["rate"] for g in GROUPS}
+        answers["error_rate_effects"] = {
+            "kv_increment": err["B"] - err["A"],
+            "rec_increment": err["C"] - err["A"],
+            "joint_increment": err["D"] - err["A"],
+            "M_KV": ((err["B"] - err["A"]) + (err["D"] - err["C"])) / 2.0,
+            "M_S": ((err["C"] - err["A"]) + (err["D"] - err["B"])) / 2.0,
+            "interaction": err["D"] - err["B"] - err["C"] + err["A"],
+            "G": err["D"] - err["C"],
+        }
+        boot_rows = []
+        for r in scored_rows:
+            e = {g: 1.0 - float(int(r[f"correct_{g}"])) for g in GROUPS}
+            boot_rows.append({
+                "task_id": r["task_id"],
+                "case_id": r.get("case_id", ""),
+                "kv_increment": e["B"] - e["A"],
+                "rec_increment": e["C"] - e["A"],
+                "joint_increment": e["D"] - e["A"],
+                "M_KV": ((e["B"] - e["A"]) + (e["D"] - e["C"])) / 2.0,
+                "M_S": ((e["C"] - e["A"]) + (e["D"] - e["B"])) / 2.0,
+                "interaction": e["D"] - e["B"] - e["C"] + e["A"],
+                "G": e["D"] - e["C"],
+            })
+        answers["error_rate_bootstrap_ci"] = task_cluster_bootstrap(
+            boot_rows, metrics=ERROR_EFFECT_METRICS, seed=seed, reps=reps
+        )
     aok_rows = [r for r in scored_rows if int(r.get("correct_A", 0)) == 1]
     for group in GROUPS:
         num = sum(1 for r in aok_rows if int(r.get(f"correct_{group}", 0)) == 1)
@@ -558,20 +606,84 @@ def _r0_behavior_union(
     return union, hashes, stats
 
 
-def _r0_d0_union(r0_root: Path) -> Tuple[set, Dict[str, str], Dict[str, Any]]:
-    path = validation._resolve_contained_file(
-        r0_root, R0_COMPARISON_FILES["d0_heads"], "r0 d0 heads"
-    )
-    _cols, rows = validation.read_csv_rows(path, "r0 d0 heads")
-    heads: set = set()
+def _r0_d0_union(r0_root: Path) -> Dict[str, Any]:
+    paths = {
+        key: validation._resolve_contained_file(
+            r0_root, R0_COMPARISON_FILES[key], f"r0 {key}"
+        )
+        for key in ("d0_heads", "d0_decision", "d0_status")
+    }
+    decision = validation.read_json(paths["d0_decision"], "r0 d0 decision")
+    status_obj = validation.read_json(paths["d0_status"], "r0 d0 status")
+    h_sha = validation.sha256_file(paths["d0_heads"], "r0 d0 heads")
+    for label, obj in (("decision", decision), ("status", status_obj)):
+        if not isinstance(obj, dict):
+            raise EvalInvalidError(f"D0 {label} 不是 JSON 对象")
+        artifacts = obj.get("artifacts")
+        if not isinstance(artifacts, dict) or artifacts.get("h_heads.csv") != h_sha:
+            raise EvalInvalidError(
+                f"D0 {label}.artifacts 中 h_heads.csv 哈希与当前文件不一致"
+            )
+    h_info = decision.get("h")
+    task_count = h_info.get("task_count") if isinstance(h_info, dict) else None
+    if (
+        not isinstance(task_count, int)
+        or isinstance(task_count, bool)
+        or task_count <= 0
+    ):
+        raise EvalInvalidError(f"D0 decision.h.task_count 非法：{task_count!r}")
+    _cols, rows = validation.read_csv_rows(paths["d0_heads"], "r0 d0 heads")
+    if not rows:
+        raise EvalInvalidError("D0 h_heads.csv 为空")
+    all_heads: set = set()
+    strict_by_kind: Dict[str, set] = {"EVICT": set(), "RETRACT": set()}
     kinds: set = set()
-    for row in rows:
-        heads.add((int(row["layer"]), int(row["head"])))
-        if row.get("kind"):
-            kinds.add(str(row["kind"]))
-    hashes = {R0_COMPARISON_FILES["d0_heads"]: validation.sha256_file(path)}
-    stats = {"n_rows": len(rows), "n_heads": len(heads), "kinds": sorted(kinds)}
-    return heads, hashes, stats
+    for idx, row in enumerate(rows, start=2):
+        kind = str(row.get("kind", ""))
+        if kind not in strict_by_kind:
+            raise EvalInvalidError(f"D0 h_heads.csv 第{idx}行 kind 非法：{kind!r}")
+        try:
+            layer = int(row["layer"])
+            head = int(row["head"])
+            raw_count = int(row["raw_intersection_count"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise EvalInvalidError(
+                f"D0 h_heads.csv 第{idx}行 layer/head/raw_intersection_count 非法"
+            ) from exc
+        if layer < 0 or head < 0 or raw_count < 0:
+            raise EvalInvalidError(f"D0 h_heads.csv 第{idx}行存在负值")
+        kinds.add(kind)
+        all_heads.add((layer, head))
+        if raw_count == task_count:
+            key = (layer, head)
+            if key in strict_by_kind[kind]:
+                raise EvalInvalidError(f"D0 h_heads.csv 重复严格头：{kind} {key}")
+            strict_by_kind[kind].add(key)
+    for kind in ("EVICT", "RETRACT"):
+        if not strict_by_kind[kind]:
+            raise EvalInvalidError(
+                f"D0 h_heads.csv 缺少 {kind} 的 {task_count}/{task_count} 严格高排名头"
+            )
+    strict_heads = set().union(*strict_by_kind.values())
+    hashes = {
+        R0_COMPARISON_FILES[key]: validation.sha256_file(paths[key], f"r0 {key}")
+        for key in ("d0_heads", "d0_decision", "d0_status")
+    }
+    stats = {
+        "n_rows": len(rows),
+        "n_heads": len(all_heads),
+        "kinds": sorted(kinds),
+        "task_count": task_count,
+        "union_all_size": len(all_heads),
+        "strict_high_rank_size": len(strict_heads),
+        "strict_counts": {k: len(v) for k, v in strict_by_kind.items()},
+    }
+    return {
+        "all": all_heads,
+        "strict": strict_heads,
+        "hashes": hashes,
+        "stats": stats,
+    }
 
 
 def _r0_distance_guard_states(
@@ -615,20 +727,29 @@ def load_r0_head_sets(r0_root: Path) -> Dict[str, Any]:
     r0_root = Path(r0_root)
     validation.reject_holdout_path(r0_root, "r0_root")
     behavior_union, behavior_hashes, behavior_stats = _r0_behavior_union(r0_root)
-    d0_union, d0_hashes, d0_stats = _r0_d0_union(r0_root)
+    d0 = _r0_d0_union(r0_root)
+    d0_union_all = d0["all"]
+    d0_strict = d0["strict"]
+    d0_strict_and_behavior = behavior_union & d0_strict
+    d0_union_all_and_behavior = behavior_union & d0_union_all
     distance_states, distance_hashes, distance_stats = _r0_distance_guard_states(
         r0_root
     )
-    intersection = behavior_union & d0_union
+    d0_stats = dict(d0["stats"])
+    d0_stats["strict_and_behavior_size"] = len(d0_strict_and_behavior)
+    d0_stats["union_all_and_behavior_size"] = len(d0_union_all_and_behavior)
     return {
         "behavior_union": behavior_union,
-        "d0_union": d0_union,
-        "intersection": intersection,
+        "d0_union": d0_union_all,
+        "d0_union_all": d0_union_all,
+        "d0_strict_high_rank": d0_strict,
+        "d0_strict_and_behavior": d0_strict_and_behavior,
+        "intersection": d0_union_all_and_behavior,
         "behavior_stats": behavior_stats,
         "d0_stats": d0_stats,
         "distance_states": distance_states,
         "distance_stats": distance_stats,
-        "hashes": {**behavior_hashes, **d0_hashes, **distance_hashes},
+        "hashes": {**behavior_hashes, **d0["hashes"], **distance_hashes},
     }
 
 
@@ -781,7 +902,9 @@ def summarize_state_heads(
 
     if r0_head_sets is not None:
         r0_behavior = set(r0_head_sets["behavior_union"])
-        r0_d0 = set(r0_head_sets["d0_union"])
+        r0_d0 = set(r0_head_sets["d0_union_all"])
+        r0_d0_strict = set(r0_head_sets["d0_strict_high_rank"])
+        r0_d0_strict_behavior = set(r0_head_sets["d0_strict_and_behavior"])
         r0_intersection = set(r0_head_sets["intersection"])
         if "distance_states" not in r0_head_sets:
             raise EvalInvalidError(
@@ -796,6 +919,7 @@ def summarize_state_heads(
         available = True
     else:
         r0_behavior, r0_d0, r0_intersection = set(), set(), set()
+        r0_d0_strict, r0_d0_strict_behavior = set(), set()
         mapping_guard = None
         available = False
 
@@ -810,6 +934,19 @@ def summarize_state_heads(
         if denominator is not None:
             out["denominator"] = denominator
         return out
+
+    def scope_block(label: str, r0_set: set) -> Dict[str, Any]:
+        return {
+            "label": label,
+            "size": len(r0_set),
+            "r1_union_overlap": overlap(selected_any_hf, r0_set, len(selected_any)),
+            "r1_high_persistence_overlap": overlap(
+                selected_high_hf, r0_set, len(selected_high)
+            ),
+            "r1_all_conditions_overlap": overlap(
+                selected_all_hf, r0_set, len(selected_all)
+            ),
+        }
 
     doc_heads: Dict[str, Any] = {}
     for label, head in (("12,6", R0_HEAD_DOC_12_6), ("24,1", R0_HEAD_DOC_24_1)):
@@ -910,11 +1047,24 @@ def summarize_state_heads(
         "r1_all_conditions_overlap_r0_d0_behavior_intersection": overlap(
             selected_all_hf, r0_intersection, len(selected_all)
         ),
+        "d0_union_all": scope_block(
+            "D0 宽口径（d/h_heads.csv 至少出现一次，d0_union_all）", r0_d0
+        ),
+        "d0_strict_high_rank": scope_block(
+            "D0 严格高排名口径（EVICT/RETRACT 下 raw_intersection_count == task_count，d0_strict_high_rank）",
+            r0_d0_strict,
+        ),
+        "d0_strict_and_behavior": scope_block(
+            "d0_strict_high_rank ∩ behavior_union", r0_d0_strict_behavior
+        ),
     }
     if available:
         r1_comparison.update({
             "r0_behavior_union_size": len(r0_behavior),
             "r0_d0_union_size": len(r0_d0),
+            "r0_d0_union_all_size": len(r0_d0),
+            "r0_d0_strict_high_rank_size": len(r0_d0_strict),
+            "r0_d0_strict_and_behavior_size": len(r0_d0_strict_behavior),
             "r0_d0_behavior_intersection_size": len(r0_intersection),
             "r0_source_hashes": dict(r0_head_sets.get("hashes", {})),
             "r0_behavior_stats": dict(r0_head_sets.get("behavior_stats", {})),

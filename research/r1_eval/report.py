@@ -60,7 +60,26 @@ def render_report(
     lines.append("# R1-1B Qwen3.5-4B Q4_K_M 离线评估报告")
     lines.append("")
     lines.append(f"- `run_id`: `{summary_metrics['run_id']}`")
-    lines.append(f"- `NOA_R1_SOURCE_SHA256`: `{summary_metrics['source_sha256']}`")
+    lines.append(f"- `schema_version`: `{summary_metrics.get('schema_version', 'NA')}`")
+    lines.append(f"- `NOA_R1_SOURCE_SHA256`（Go 测量程序）: `{summary_metrics['source_sha256']}`")
+    lines.append(f"- `eval_source_sha256`（评估器）: `{summary_metrics.get('eval_source_sha256', 'NA')}`")
+    r0_hashes = summary_metrics.get("r0_scorer_hashes") or {}
+    lines.append(
+        "- `r0_scorer_hashes`: "
+        + "、".join(f"`{k}={v}`" for k, v in sorted(r0_hashes.items()))
+    )
+    live = context.get("live_verify") or {}
+    if live.get("used_r1lab_bin"):
+        checks_text = "、".join(
+            f"{k}:{v}" for k, v in live.get("checks_by_batch", {}).items()
+        )
+        live_text = (
+            f"启用（`r1lab_sha256={live.get('r1lab_sha256')}`；"
+            f"5 批 checks 数：{checks_text}；全部 pass）"
+        )
+    else:
+        live_text = "未启用（本次未现场调用 r1lab；离线哈希链/recomputed 校验仍强制）"
+    lines.append(f"- `r1lab verify` 现场复验：{live_text}")
     lines.append(f"- `yuuka_commit`: `{summary_metrics['yuuka_commit']}`")
     lines.append(
         f"- 固定参数：`kv_format={params['kv_format']}`、`seed={params['seed']}`、"
@@ -288,6 +307,64 @@ def render_report(
         f"reps={params['bootstrap_reps']}，百分位 2.5%/97.5%）；单任务分层仅列配对差，CI 标记不可估。"
     )
     lines.append("")
+    lines.append("### 5.1 完整答案错误率双通道效应（Behavior / C）")
+    lines.append("")
+    batch_strata = {s["key"]: s for s in strata["scopes"]["source_batch"]}
+    rate_rows = []
+    effect_rows = []
+
+    def _err_ci(boot: Mapping[str, Any], metric: str) -> str:
+        if not boot:
+            return "NA"
+        if not boot.get("estimable"):
+            return "NA（单任务不可估）"
+        m = boot["metrics"][metric]
+        return f"{_fmt(m['low'], 4)}–{_fmt(m['high'], 4)}"
+
+    for batch_key, label in (("run-behavior", "Behavior"), ("run-c", "C")):
+        s = batch_strata.get(batch_key)
+        if not s:
+            continue
+        ans = s["answers"]
+        if not ans.get("scored_cases"):
+            continue
+        er = ans["error_rate_by_group"]
+        rate_rows.append([
+            label, f"{ans['scored_cases']} 例/{s['n_tasks']} 任务",
+            *[
+                f"{er[g]['numerator']}/{er[g]['denominator']}={_fmt(er[g]['rate'], 4)}"
+                for g in GROUPS
+            ],
+        ])
+        eff = ans["error_rate_effects"]
+        boot = ans.get("error_rate_bootstrap_ci")
+        note = "仅作描述，不推断机制" if batch_key == "run-c" else "小样本描述"
+        effect_rows.append([
+            label, f"{ans['scored_cases']} 例/{s['n_tasks']} 任务",
+            _fmt(eff["M_KV"], 4), _err_ci(boot, "M_KV"),
+            _fmt(eff["M_S"], 4), _err_ci(boot, "M_S"),
+            _fmt(eff["interaction"], 4), _err_ci(boot, "interaction"),
+            _fmt(eff["G"], 4), _err_ci(boot, "G"), note,
+        ])
+    lines.append(_table(
+        ["批次", "例/任务", "A 错误率", "B 错误率", "C 错误率", "D 错误率"],
+        rate_rows,
+    ))
+    lines.append("")
+    lines.append(_table(
+        [
+            "批次", "例/任务", "M_KV", "95% CI", "M_S", "95% CI",
+            "I", "95% CI", "G", "95% CI", "说明",
+        ],
+        effect_rows,
+    ))
+    lines.append("")
+    lines.append(
+        "- 错误率按各组 `1 - correct` 计算，沿用 `M_KV`、`M_S`、`I=interaction`、`G` 定义；"
+        "95% CI 同样按 `task_id` 整簇重采样（seed=42，reps=10000）；"
+        "Behavior 为小样本描述，C 仅 2 例/2 异质任务，仅作描述，不推断机制。"
+    )
+    lines.append("")
 
     # State heads.
     lines.append("## 6. 状态层头汇总与 R0 对照（仅作线索，不宣称因果）")
@@ -367,25 +444,55 @@ def render_report(
             f"R1 全条件头数 = {r0cmp.get('r1_all_conditions_heads_count')}。"
         )
         lines.append("")
+        d0_all = r0cmp.get("d0_union_all") or {}
+        d0_strict = r0cmp.get("d0_strict_high_rank") or {}
+        d0_strict_beh = r0cmp.get("d0_strict_and_behavior") or {}
+        lines.append(
+            f"- R0 D0 双口径（映射对齐后）：`d0_union_all` 宽口径 = `d/h_heads.csv` 中至少出现一次"
+            f"（{d0_all.get('size')} 头）；`d0_strict_high_rank` 严格高排名 = 对应语义 EVICT/RETRACT 下"
+            f"`raw_intersection_count == decision.h.task_count`（{d0_strict.get('size')} 头）；"
+            f"`d0_strict_and_behavior` = 严格口径 ∩ `behavior_union`（{d0_strict_beh.get('size')} 头）；"
+            f"旧 `r0_d0_behavior_intersection` 为宽口径 ∩ `behavior_union`"
+            f"（{r0cmp.get('r0_d0_behavior_intersection_size')} 头）。"
+        )
+        lines.append("")
         overlap_rows = []
-        for label, key in (
-            ("R0 Behavior 并集", "r0_behavior_union"),
-            ("R0 D0 并集", "r0_d0_union"),
-            ("R0 D0∩Behavior", "r0_d0_behavior_intersection"),
-        ):
-            union_ov = r0cmp[f"r1_union_overlap_{key}"]
-            high_ov = r0cmp[f"r1_high_persistence_overlap_{key}"]
-            all_ov = r0cmp[f"r1_all_conditions_overlap_{key}"]
-            overlap_rows.append([
+
+        def _overlap_row(
+            label: str, size: Any, union_ov: Mapping[str, Any],
+            high_ov: Mapping[str, Any], all_ov: Mapping[str, Any],
+        ) -> List[Any]:
+            return [
                 label,
-                r0cmp.get(f"{key}_size", "NA"),
+                size,
                 f"{union_ov['count']}/{union_ov.get('denominator', r0cmp.get('r1_union_size'))}",
                 ", ".join(f"({a},{b})" for a, b in union_ov["heads"][:15]) or "-",
                 f"{high_ov['count']}/{high_ov.get('denominator', r0cmp.get('r1_high_persistence_denominator'))}",
                 ", ".join(f"({a},{b})" for a, b in high_ov["heads"][:15]) or "-",
                 f"{all_ov['count']}/{all_ov.get('denominator', r0cmp.get('r1_all_conditions_heads_count'))}",
                 ", ".join(f"({a},{b})" for a, b in all_ov["heads"][:15]) or "-",
-            ])
+            ]
+
+        overlap_rows.append(_overlap_row(
+            "R0 Behavior 并集",
+            r0cmp.get("r0_behavior_union_size", "NA"),
+            r0cmp["r1_union_overlap_r0_behavior_union"],
+            r0cmp["r1_high_persistence_overlap_r0_behavior_union"],
+            r0cmp["r1_all_conditions_overlap_r0_behavior_union"],
+        ))
+        for block in (d0_all, d0_strict, d0_strict_beh):
+            overlap_rows.append(_overlap_row(
+                block.get("label", "NA"), block.get("size", "NA"),
+                block["r1_union_overlap"], block["r1_high_persistence_overlap"],
+                block["r1_all_conditions_overlap"],
+            ))
+        overlap_rows.append(_overlap_row(
+            "R0 D0 宽口径∩Behavior（旧交集）",
+            r0cmp.get("r0_d0_behavior_intersection_size", "NA"),
+            r0cmp["r1_union_overlap_r0_d0_behavior_intersection"],
+            r0cmp["r1_high_persistence_overlap_r0_d0_behavior_intersection"],
+            r0cmp["r1_all_conditions_overlap_r0_d0_behavior_intersection"],
+        ))
         lines.append(_table(
             [
                 "R0 集合（映射对齐后）", "R0 大小",
@@ -401,8 +508,8 @@ def render_report(
             raw_rows = []
             for label, key in (
                 ("R0 Behavior 并集", "r0_behavior_union"),
-                ("R0 D0 并集", "r0_d0_union"),
-                ("R0 D0∩Behavior", "r0_d0_behavior_intersection"),
+                ("R0 D0 宽口径并集", "r0_d0_union"),
+                ("R0 D0 宽口径∩Behavior", "r0_d0_behavior_intersection"),
             ):
                 u = raw[f"r1_union_overlap_{key}"]
                 h = raw[f"r1_high_persistence_overlap_{key}"]
