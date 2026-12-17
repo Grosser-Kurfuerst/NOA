@@ -4,6 +4,8 @@
 *.test
 *.out
 coverage.txt
+go.work
+go.work.sum
 
 # adapters (TypeScript / Node)
 adapters/pi-extension/node_modules/
