@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import os
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 from noa_r0 import supplement as r0_supplement
 
+from r1_eval import __main__ as cli
 from r1_eval import evaluate, summary, validation
 from r1_eval.constants import (
     BATCH_SPECS,
@@ -532,7 +535,7 @@ class EvaluateEndToEndTests(unittest.TestCase):
                 str(p.relative_to(run_root)): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in sorted(run_root.rglob("*")) if p.is_file()
             }
-            result = evaluate.run_evaluation(
+            result = evaluate._run_offline_evaluation_for_tests(
                 run_root, r0, out_dir, bootstrap_reps=20, seed=42
             )
             self.assertEqual(result["status"]["status"], "pass")
@@ -615,7 +618,7 @@ class EvaluateEndToEndTests(unittest.TestCase):
             self.assertEqual(row_12_3["in_r0_behavior_union"], "1")
             # Build once more into the same output should fail without overwriting.
             with self.assertRaises(EvalOutputExistsError):
-                evaluate.run_evaluation(run_root, r0, out_dir, bootstrap_reps=5)
+                evaluate._run_offline_evaluation_for_tests(run_root, r0, out_dir, bootstrap_reps=5)
             # Original run files unchanged.
             after = {
                 str(p.relative_to(run_root)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -709,10 +712,50 @@ class EvaluateEndToEndTests(unittest.TestCase):
                 rr, r0p, _raw2 = _build_fixture(case_base)
                 mutate(rr, r0p)
                 with self.assertRaises(EvalInvalidError, msg=mutate.__name__) as ctx:
-                    evaluate.run_evaluation(
+                    evaluate._run_offline_evaluation_for_tests(
                         rr, r0p, case_base / "out", bootstrap_reps=5, seed=42
                     )
                 self.assertIn(needle, str(ctx.exception), msg=mutate.__name__)
+
+    def test_formal_requires_live_verify_and_blocks_pass_on_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "base"
+            base.mkdir()
+            run_root, r0, _raw = _build_fixture(base)
+            out_dir = run_root / "eval-formal"
+            with self.assertRaises(EvalInvalidError) as ctx:
+                evaluate.run_evaluation(run_root, r0, out_dir)
+            self.assertIn("--r1lab-bin", str(ctx.exception))
+            self.assertIn("--model", str(ctx.exception))
+            self.assertFalse(out_dir.exists())
+
+            nope_bin = Path(td) / "missing-r1lab"
+            dummy_model = Path(td) / "dummy.gguf"
+            dummy_model.write_bytes(b"not-a-model")
+            with self.assertRaises(EvalInvalidError):
+                evaluate.run_evaluation(
+                    run_root, r0, out_dir,
+                    r1lab_bin=nope_bin, model=dummy_model,
+                )
+            self.assertFalse(out_dir.exists())
+            fake_fail = Path(td) / "fake-r1lab"
+            fake_fail.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_fail.chmod(0o755)
+            with self.assertRaises(EvalInvalidError):
+                evaluate.run_evaluation(
+                    run_root, r0, out_dir,
+                    r1lab_bin=fake_fail, model=dummy_model,
+                )
+            self.assertFalse(out_dir.exists())
+
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cli_exc:
+                    cli.main([
+                        "--run-root", str(run_root),
+                        "--r0-run-root", str(r0),
+                        "--out", str(out_dir),
+                    ])
+            self.assertEqual(cli_exc.exception.code, 2)
 
 
 if __name__ == "__main__":
