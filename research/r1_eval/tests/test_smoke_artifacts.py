@@ -37,9 +37,21 @@ def _read_raw_case(r0_root: Path, rel: str, cid: str) -> dict:
 
 class SmokeArtifactsTests(unittest.TestCase):
     def setUp(self):
-        runs_dir = Path(os.environ.get("R1_EVAL_RUNS_DIR", str(Path.cwd() / "r1-runs")))
+        # research/r1_eval/tests/test_smoke_artifacts.py -> research (= ~/noa-research)
+        research_root = Path(__file__).resolve().parents[1].parent
+        runs_env = os.environ.get("NOA_R1_RUNS_ROOT") or os.environ.get(
+            "R1_EVAL_RUNS_DIR"
+        )
+        runs_dir = Path(runs_env) if runs_env else research_root / "r1-runs"
         self.smoke_root = runs_dir / "20261216T181116Z"
-        self.r0_root = Path(os.environ.get("R1_EVAL_R0_ROOT", str(Path.cwd() / "runs" / "20261215T060127Z")))
+        r0_env = os.environ.get("NOA_R1_R0_ROOT") or os.environ.get(
+            "R1_EVAL_R0_ROOT"
+        )
+        self.r0_root = (
+            Path(r0_env)
+            if r0_env
+            else research_root / "runs" / "20261215T060127Z"
+        )
         if not self.smoke_root.is_dir():
             self.skipTest(f"旧冒烟运行目录不存在：{self.smoke_root}")
         if not self.r0_root.is_dir():
