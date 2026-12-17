@@ -1,6 +1,6 @@
 # R1 总体方案与技术预检
 
-**R1-1A 与 R1-1B 已完成独立验收并[归档](results/README.md)，下一步进入 R1-2A（35B 量化轻量摸底）。** R1（Phase 3A-0）用 `yuuka` 纯 Go CPU 路径检查 R0 现象能否迁移到量化 4B 与 35B MoE。首批 17 例用于复核指定现象，不估计总体失效率。算法探索与正式对照分别交给 [Phase 3A-1 与 3A-2](../roadmap.md#phase-3a-repair)，不在 R1 实现局部修复、选择器或 HIP 内核。
+**R1-1A、R1-1B 与 R1-2A 已完成独立验收并[归档](results/README.md)，下一步进入 R1-2B（35B 量化 17 例正式四组）。** R1（Phase 3A-0）用 `yuuka` 纯 Go CPU 路径检查 R0 现象能否迁移到量化 4B 与 35B MoE。首批 17 例用于复核指定现象，不估计总体失效率。算法探索与正式对照分别交给 [Phase 3A-1 与 3A-2](../roadmap.md#phase-3a-repair)，不在 R1 实现局部修复、选择器或 HIP 内核。
 
 实施细节见 [R1-1A 实现规格](phase-1a.md)。文档路径索引见 [R1 README](README.md)。
 
