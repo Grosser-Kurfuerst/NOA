@@ -153,15 +153,98 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("(none)", direction_map)
         self.assertEqual(direction_map["(none)"]["n_cases"], 1)
 
+    def test_gdn_head_mapping_bijection_points_and_errors(self):
+        meta = summary.head_mapping_metadata()
+        self.assertEqual((meta["groups"], meta["rank"], meta["repeat"]), (16, 32, 2))
+        self.assertIn("hf_to_yuuka", meta["formula"])
+        self.assertIn("yuuka_to_hf", meta["formula"])
+        mapped = {summary.hf_to_yuuka_head(h) for h in range(32)}
+        self.assertEqual(mapped, set(range(32)))
+        for h in range(32):
+            self.assertEqual(summary.yuuka_to_hf_head(summary.hf_to_yuuka_head(h)), h)
+            self.assertEqual(summary.hf_to_yuuka_head(summary.yuuka_to_hf_head(h)), h)
+        for hf, yk in ((6, 3), (1, 16), (2, 1), (3, 17)):
+            self.assertEqual(summary.hf_to_yuuka_head(hf), yk)
+            self.assertEqual(summary.yuuka_to_hf_head(yk), hf)
+        self.assertEqual((12, summary.hf_to_yuuka_head(6)), (12, 3))
+        self.assertEqual((24, summary.hf_to_yuuka_head(1)), (24, 16))
+        self.assertEqual((22, summary.hf_to_yuuka_head(2)), (22, 1))
+        self.assertEqual((20, summary.yuuka_to_hf_head(17)), (20, 3))
+        for kwargs in (
+            {"groups": 0},
+            {"groups": -1},
+            {"groups": True},
+            {"groups": 16.0},
+            {"groups": 16, "rank": 0},
+            {"groups": 16, "rank": -32},
+            {"groups": 16, "rank": 30},
+            {"groups": 16, "rank": "32"},
+        ):
+            with self.assertRaises(EvalInvalidError):
+                summary.hf_to_yuuka_head(0, **kwargs)
+            with self.assertRaises(EvalInvalidError):
+                summary.yuuka_to_hf_head(0, **kwargs)
+        for bad in (-1, 32, 1.0, True):
+            with self.assertRaises(EvalInvalidError):
+                summary.hf_to_yuuka_head(bad)
+            with self.assertRaises(EvalInvalidError):
+                summary.yuuka_to_hf_head(bad)
+        good = summary.validate_gdn_head_config(
+            {"SSMGroupCount": 16, "SSMTimeStepRank": 32}
+        )
+        self.assertEqual((good["groups"], good["rank"], good["repeat"]), (16, 32, 2))
+        for bad_cfg in (
+            None,
+            {},
+            {"SSMGroupCount": 8, "SSMTimeStepRank": 32},
+            {"SSMGroupCount": 16, "SSMTimeStepRank": 64},
+            {"SSMGroupCount": True, "SSMTimeStepRank": 32},
+        ):
+            with self.assertRaises(EvalInvalidError):
+                summary.validate_gdn_head_config(bad_cfg)
+
+    def test_head_mapping_guard_and_failure(self):
+        case_id = "dist-t00-RETRACT-d1024"
+        r1_rows = []
+        r0_states = {}
+        r0_identity = {}
+        for layer in range(24):
+            for head in range(32):
+                den = 1.0 + head / 100.0 + layer / 10000.0
+                rel = 0.5 + (layer * 32 + head) / 100000.0
+                r1_rows.append({
+                    "case_id": case_id, "channel": "gdn", "layer": layer,
+                    "head": head, "num": rel * den, "den": den, "rel": rel,
+                })
+                r0_states[(layer, summary.yuuka_to_hf_head(head))] = {
+                    "den": den, "rel": rel,
+                }
+                r0_identity[(layer, head)] = {"den": den, "rel": rel}
+        guard = summary.compute_head_mapping_guard(r1_rows, r0_states)
+        self.assertEqual(guard["n_heads"], 768)
+        self.assertGreater(guard["corr_den_mapped"], 0.99)
+        self.assertGreater(guard["corr_den_mapped"], guard["corr_den_raw"])
+        self.assertEqual(guard["corr_den"], guard["corr_den_mapped"])
+        self.assertEqual(guard["corr_rel"], guard["corr_rel_mapped"])
+        self.assertTrue(guard["passed"])
+        with self.assertRaises(EvalInvalidError):
+            summary.compute_head_mapping_guard(r1_rows, r0_identity)
+        bad = dict(r0_states)
+        bad.pop(next(iter(bad)))
+        with self.assertRaises(EvalInvalidError):
+            summary.compute_head_mapping_guard(r1_rows, bad)
+
     def test_state_heads_persistence_and_r0_comparison(self):
         layers = list(range(23)) + [24]
+        guard_cid = "dist-t00-RETRACT-d1024"
 
         def states_for(cid: str, task_id: str, base: float):
             rows = []
             for layer in layers:
                 for head in range(32):
                     rel = base + (layer * 32 + head) / 100000.0
-                    if (layer, head) in ((12, 6), (24, 1)):
+                    den = 1.0 + head / 100.0
+                    if (layer, head) in ((12, 3), (24, 16)):
                         rel += 100.0
                     rows.append({
                         "case_id": cid,
@@ -169,13 +252,18 @@ class SummaryTests(unittest.TestCase):
                         "channel": "gdn",
                         "layer": layer,
                         "head": head,
-                        "num": rel,
-                        "den": 1.0,
+                        "num": rel * den,
+                        "den": den,
                         "rel": rel,
                     })
             return rows
 
-        states = states_for("c1", "t1", 0.5) + states_for("c2", "t2", 0.4)
+        target_states = states_for(guard_cid, "t00", 0.5)
+        states = (
+            states_for("c1", "t1", 0.5)
+            + states_for("c2", "t2", 0.4)
+            + target_states
+        )
         paired = [
             {
                 "case_id": "c1", "task_id": "t1", "source_batch": "matrix",
@@ -187,13 +275,26 @@ class SummaryTests(unittest.TestCase):
                 "kind": "RETRACT", "family": "tests", "direction": "",
                 "d": 896,
             },
+            {
+                "case_id": guard_cid, "task_id": "t00", "source_batch": "distance",
+                "kind": "RETRACT", "family": "tests", "direction": "",
+                "d": 896,
+            },
         ]
+        r0_distance_states = {
+            (row["layer"], summary.yuuka_to_hf_head(row["head"])): {
+                "den": row["den"], "rel": row["rel"],
+            }
+            for row in target_states
+        }
         r0_sets = {
-            "behavior_union": {(12, 6), (1, 1)},
+            "behavior_union": {(12, 6), (1, 1), (24, 1)},
             "d0_union": {(12, 6), (2, 2)},
             "intersection": {(12, 6)},
+            "distance_states": r0_distance_states,
+            "distance_stats": {"case_id": guard_cid, "n_heads": 768},
             "hashes": {"d/h_heads.csv": "abc"},
-            "behavior_stats": {"union_size": 2},
+            "behavior_stats": {"union_size": 3},
             "d0_stats": {"n_heads": 2},
         }
         head_rows, summ = summary.summarize_state_heads(states, paired, r0_sets)
@@ -201,27 +302,42 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(summ["persistence"]["top_heads_per_condition"], TOP_HEADS)
         self.assertEqual(len(summ["persistence"]["all_conditions_heads"]), TOP_HEADS)
         self.assertEqual(len(head_rows), 768)
-        # Highest head is (24,1) because its +100 bonus ties (12,6), sorted by layer/head ->
-        # (12,6) has layer 12 and ranks first.
-        top = [
-            r for r in head_rows if r["selected_top5"] == 1
-        ]
+        self.assertEqual(summ["head_mapping"]["groups"], 16)
+        self.assertEqual(summ["head_mapping"]["rank"], 32)
+        self.assertEqual(summ["head_mapping"]["repeat"], 2)
+        by_head = {(r["layer"], r["head"]): r for r in head_rows}
+        self.assertEqual(by_head[(12, 3)]["hf_head"], 6)
+        self.assertEqual(by_head[(12, 3)]["is_doc_head_12_6"], 1)
+        self.assertEqual(by_head[(12, 6)]["is_doc_head_12_6"], 0)
+        self.assertEqual(by_head[(24, 16)]["hf_head"], 1)
+        self.assertEqual(by_head[(24, 16)]["is_doc_head_24_1"], 1)
+        top = [r for r in head_rows if r["selected_top5"] == 1]
         self.assertEqual(len(top), 39)
-        self.assertIn((12, 6), {(r["layer"], r["head"]) for r in top})
-        self.assertIn((24, 1), {(r["layer"], r["head"]) for r in top})
+        top_keys = {(r["layer"], r["head"]) for r in top}
+        self.assertIn((12, 3), top_keys)
+        self.assertIn((24, 16), top_keys)
         doc = summ["doc_heads"]
+        self.assertEqual(doc["12,6"]["yuuka_head"], 3)
+        self.assertEqual(doc["12,6"]["hf_head"], 6)
         self.assertTrue(doc["12,6"]["selected_all_conditions"])
-        self.assertEqual(doc["12,6"]["selected_conditions_count"], 1)
+        self.assertEqual(doc["24,1"]["yuuka_head"], 16)
+        self.assertEqual(doc["24,1"]["hf_head"], 1)
         self.assertTrue(doc["24,1"]["selected_all_conditions"])
-        self.assertTrue(summ["r0_comparison"]["available"])
+        cmp = summ["r0_comparison"]
+        self.assertTrue(cmp["available"])
+        self.assertEqual(cmp["r1_union_overlap_r0_behavior_union"]["count"], 2)
+        self.assertEqual(cmp["r1_union_overlap_r0_d0_union"]["count"], 1)
         self.assertEqual(
-            summ["r0_comparison"]["r1_union_overlap_r0_behavior_union"]["count"], 1
-        )
-        self.assertEqual(
-            summ["r0_comparison"]["r1_union_overlap_r0_d0_behavior_intersection"]["heads"],
+            cmp["r1_union_overlap_r0_d0_behavior_intersection"]["heads"],
             [[12, 6]],
         )
-        self.assertEqual(summ["r0_comparison"]["r0_d0_behavior_intersection_size"], 1)
+        self.assertEqual(cmp["r0_d0_behavior_intersection_size"], 1)
+        self.assertEqual(cmp["r1_high_persistence_denominator"], 0)
+        self.assertIn("unmapped_raw_reference", cmp)
+        guard = cmp["head_mapping_guard"]
+        self.assertGreater(guard["corr_den_mapped"], 0.99)
+        self.assertGreater(guard["corr_den_mapped"], guard["corr_den_raw"])
+        self.assertTrue(guard["passed"])
 
     def test_r0_head_sets_loader_read_only_and_holdout_safe(self):
         with tempfile.TemporaryDirectory() as td:
@@ -250,11 +366,29 @@ class SummaryTests(unittest.TestCase):
                             "head": head,
                             "rel": 0.9 if (layer, head) == (12, 6) else 0.1,
                         })
+            (root / "b" / "distance").mkdir(parents=True)
+            with (root / "b" / "distance" / "states.csv").open("w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(
+                    f,
+                    fieldnames=["case_id", "task_id", "kind", "distance", "channel", "layer", "head", "num", "den", "rel"],
+                )
+                w.writeheader()
+                for layer in range(24):
+                    for head in range(32):
+                        rel = 0.1 + (layer * 32 + head) / 100000.0
+                        w.writerow({
+                            "case_id": "dist-t00-RETRACT-d1024", "task_id": "t00",
+                            "kind": "RETRACT", "distance": 1024, "channel": "gdn",
+                            "layer": layer, "head": head,
+                            "num": rel, "den": 1.0, "rel": rel,
+                        })
             loaded = summary.load_r0_head_sets(root)
             self.assertEqual(loaded["d0_union"], {(12, 6), (4, 5)})
             self.assertEqual(loaded["behavior_union"], {(12, 6), (4, 5), (1, 1)})
             self.assertEqual(loaded["intersection"], {(12, 6), (4, 5)})
+            self.assertEqual(len(loaded["distance_states"]), 768)
             self.assertIn("d/h_heads.csv", loaded["hashes"])
+            self.assertIn("b/distance/states.csv", loaded["hashes"])
             holdout = root / "c" / "holdout.jsonl"
             holdout.parent.mkdir()
             holdout.write_text("{}\n", encoding="utf-8")

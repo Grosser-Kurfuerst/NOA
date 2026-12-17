@@ -148,8 +148,28 @@ def _build_summary_metrics(
     strata = summary.build_strata(
         scored_outputs["scored_paired"], seed=seed, reps=bootstrap_reps
     )
+    layouts = []
+    for batch in dataset["batches"]:
+        model = batch["manifest"].get("model")
+        config = model.get("config") if isinstance(model, Mapping) else None
+        layouts.append(
+            summary.validate_gdn_head_config(
+                config, f"{batch['name']} model.config"
+            )
+        )
+    gdn_layout = layouts[0]
+    if any(
+        (item["groups"], item["rank"])
+        != (gdn_layout["groups"], gdn_layout["rank"])
+        for item in layouts[1:]
+    ):
+        raise EvalInvalidError("各批次模型 GDN 头布局不一致")
     head_rows, head_summary = summary.summarize_state_heads(
-        dataset["states"], scored_outputs["scored_paired"], r0_head_sets
+        dataset["states"],
+        scored_outputs["scored_paired"],
+        r0_head_sets,
+        head_groups=gdn_layout["groups"],
+        head_rank=gdn_layout["rank"],
     )
     plan = dataset["plan"]
     per_batch = []
@@ -193,6 +213,7 @@ def _build_summary_metrics(
         "behavior": scored_outputs["behavior_summary"],
         "c_cases": scored_outputs["c_summary"],
         "strata": strata,
+        "head_mapping": head_summary["head_mapping"],
         "state_heads": head_summary,
         "r0_bf16_baseline": {
             "n_cases": baseline_data["n_cases"],
@@ -383,6 +404,7 @@ def run_evaluation(
         }
     context = {
         "started": started,
+        "started_cst": started["cst"],
         "batch_gates": [
             {
                 "name": b["name"],

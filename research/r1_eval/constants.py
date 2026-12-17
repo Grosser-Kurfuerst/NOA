@@ -96,13 +96,23 @@ TOP_HEADS = 39
 GDN_HEADS_PER_CASE = 768
 RECURRENT_LAYERS = 24
 GDN_HEADS_PER_LAYER = 32
+# Qwen3.5-4B GDN head layout from manifest.model.config:
+# SSMGroupCount=16, SSMTimeStepRank=32. yuuka backend/cpu/gdn.go uses
+# kh := h % groups, so h_yuuka = r * groups + g; Hugging Face Transformers
+# repeat_interleave(repeat) uses h_hf = g * repeat + r.
+GDN_HEAD_GROUPS = 16
+GDN_HEAD_RANK = 32
+GDN_HEAD_REPEAT = GDN_HEAD_RANK // GDN_HEAD_GROUPS
 R0_HEAD_DOC_12_6 = (12, 6)
 R0_HEAD_DOC_24_1 = (24, 1)
+R0_DISTANCE_GUARD_CASE_ID = "dist-t00-RETRACT-d1024"
+HIGH_PERSISTENCE_MIN_CONDITIONS = 10
 
 R0_COMPARISON_FILES = {
     "d0_heads": "d/h_heads.csv",
     "behavior_states": "supplement/behavior/states.csv",
     "behavior_cases": "supplement/behavior/cases.jsonl",
+    "distance_states": "b/distance/states.csv",
 }
 
 R0_BASELINE_PAIRED = {

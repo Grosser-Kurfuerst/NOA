@@ -12,7 +12,7 @@ from pathlib import Path
 
 from noa_r0 import supplement as r0_supplement
 
-from r1_eval import evaluate, validation
+from r1_eval import evaluate, summary, validation
 from r1_eval.constants import (
     BATCH_SPECS,
     EXPECTED_BEHAVIOR_CASES,
@@ -155,7 +155,10 @@ def _build_fixture(td: Path):
             "schema_version": "r1-1a-v1",
             "stage": "run",
             "run_id": run_root.name,
-            "model": {"path": "/models/test.gguf", "sha256": "b" * 64},
+            "model": {
+                "path": "/models/test.gguf", "sha256": "b" * 64,
+                "config": {"SSMGroupCount": 16, "SSMTimeStepRank": 32},
+            },
             "tokenizer": {"model": "test", "pre": "test", "vocab": 16, "eos": 99},
             "yuuka_commit": EXPECTED_YUUKA_COMMIT,
             "noa_source_sha256": plan["source_sha256"],
@@ -254,13 +257,14 @@ def _build_fixture(td: Path):
             for layer in LAYERS:
                 for head in range(32):
                     rel = 0.5 + (layer * 32 + head) / 100000.0
-                    if (layer, head) in ((12, 6), (24, 1)):
+                    den = 1.0 + head / 100.0
+                    if (layer, head) in ((12, 3), (24, 16)):
                         rel += 2.0
                     state_rows.append({
                         "case_id": cid, "task_id": case["task_id"], "kind": case["kind"],
                         "distance": case["d"], "model": "test.gguf", "kv_format": "f16",
                         "channel": "gdn", "layer": layer, "head": head,
-                        "num": rel, "den": 1.0, "rel": rel,
+                        "num": rel * den, "den": den, "rel": rel,
                     })
                 state_rows.append({
                     "case_id": cid, "task_id": case["task_id"], "kind": case["kind"],
@@ -407,6 +411,36 @@ def _build_fixture(td: Path):
                 "case_id": "bh00-en_to_zh-d256", "channel": "gdn", "layer": layer,
                 "head": head, "rel": rel,
             })
+    (r0 / "b" / "distance").mkdir(parents=True, exist_ok=True)
+    with (r0 / "b" / "distance" / "states.csv").open(
+        "w", newline="", encoding="utf-8"
+    ) as f:
+        w = csv.DictWriter(
+            f,
+            fieldnames=[
+                "case_id", "task_id", "kind", "distance", "channel",
+                "layer", "head", "num", "den", "rel",
+            ],
+            lineterminator="\n",
+        )
+        w.writeheader()
+        for layer in LAYERS:
+            for head in range(32):
+                rel = 0.5 + (layer * 32 + head) / 100000.0
+                den = 1.0 + head / 100.0
+                if (layer, head) in ((12, 3), (24, 16)):
+                    rel += 2.0
+                w.writerow({
+                    "case_id": "dist-t00-RETRACT-d1024", "task_id": "t00",
+                    "kind": "RETRACT", "distance": 1024, "channel": "gdn",
+                    "layer": layer, "head": summary.yuuka_to_hf_head(head),
+                    "num": rel * den, "den": den, "rel": rel,
+                })
+            w.writerow({
+                "case_id": "dist-t00-RETRACT-d1024", "task_id": "t00",
+                "kind": "RETRACT", "distance": 1024, "channel": "conv",
+                "layer": layer, "head": -1, "num": 0.1, "den": 1.0, "rel": 0.1,
+            })
     return run_root, r0, raw
 
 
@@ -453,6 +487,40 @@ class EvaluateEndToEndTests(unittest.TestCase):
             self.assertEqual(summary["behavior"]["pair_summary"]["D"]["both_obey_new_count"], 0)
             self.assertEqual(summary["c_cases"]["n_cases"], 2)
             self.assertFalse(summary["c_cases"]["semantic_effect_estimate"]["estimated"])
+            self.assertEqual(summary["head_mapping"]["groups"], 16)
+            self.assertEqual(summary["head_mapping"]["rank"], 32)
+            self.assertEqual(summary["head_mapping"]["repeat"], 2)
+            self.assertEqual(summary["state_heads"]["head_mapping"], summary["head_mapping"])
+            cmp = summary["state_heads"]["r0_comparison"]
+            self.assertTrue(cmp["available"])
+            guard = cmp["head_mapping_guard"]
+            self.assertEqual(guard["n_heads"], 768)
+            self.assertGreater(guard["corr_den_mapped"], 0.99)
+            self.assertGreater(guard["corr_den_mapped"], guard["corr_den_raw"])
+            self.assertTrue(guard["passed"])
+            self.assertEqual(cmp["r1_high_persistence_threshold_conditions"], 10)
+            self.assertEqual(cmp["r1_high_persistence_denominator"], 39)
+            for key in (
+                "r0_behavior_union",
+                "r0_d0_union",
+                "r0_d0_behavior_intersection",
+            ):
+                ov = cmp[f"r1_high_persistence_overlap_{key}"]
+                self.assertEqual(ov["count"], 2)
+                self.assertEqual(ov["denominator"], 39)
+                self.assertIn([12, 6], ov["heads"])
+                self.assertIn([24, 1], ov["heads"])
+            self.assertIn("unmapped_raw_reference", cmp)
+            with (out_dir / "state_heads.csv").open(newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                self.assertIn("hf_head", reader.fieldnames)
+                rows = list(reader)
+            row_12_3 = next(
+                r for r in rows if r["layer"] == "12" and r["head"] == "3"
+            )
+            self.assertEqual(row_12_3["hf_head"], "6")
+            self.assertEqual(row_12_3["is_doc_head_12_6"], "1")
+            self.assertEqual(row_12_3["in_r0_behavior_union"], "1")
             # Build once more into the same output should fail without overwriting.
             with self.assertRaises(EvalOutputExistsError):
                 evaluate.run_evaluation(run_root, r0, out_dir, bootstrap_reps=5)
@@ -469,6 +537,20 @@ class EvaluateEndToEndTests(unittest.TestCase):
             self.assertIn("C 复核结果", report_text)
             self.assertIn("状态层头汇总", report_text)
             self.assertIn("仅作线索", report_text)
+            self.assertNotIn("- 评估时间（UTC+8）：``", report_text)
+            self.assertRegex(
+                report_text,
+                r"- 评估时间（UTC\+8）：`\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \+0800`",
+            )
+            self.assertIn("kl_D→add", report_text)
+            self.assertIn("kl_A→add", report_text)
+            self.assertIn("yuuka_head", report_text)
+            self.assertIn("hf_head", report_text)
+            self.assertIn("corr_den", report_text)
+            self.assertIn("corr_rel", report_text)
+            self.assertIn("高持久头", report_text)
+            self.assertIn("不推断具体指标列", report_text)
+            self.assertIn("RETRACT\\|tests", report_text)
 
 
 if __name__ == "__main__":

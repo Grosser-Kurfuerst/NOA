@@ -10,9 +10,13 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from . import validation
 from .constants import (
+    GDN_HEAD_GROUPS,
+    GDN_HEAD_RANK,
     GDN_HEADS_PER_CASE,
     GDN_HEADS_PER_LAYER,
+    HIGH_PERSISTENCE_MIN_CONDITIONS,
     R0_COMPARISON_FILES,
+    R0_DISTANCE_GUARD_CASE_ID,
     R0_HEAD_DOC_12_6,
     R0_HEAD_DOC_24_1,
     RECURRENT_LAYERS,
@@ -38,6 +42,7 @@ CONTINUOUS_METRICS = (
 )
 BOOTSTRAP_METRICS = CONTINUOUS_METRICS
 NA = "NA"
+HEAD_MAPPING_DEN_CORR_MIN = 0.99
 
 
 def _finite(value: Any, what: str) -> float:
@@ -48,6 +53,198 @@ def _finite(value: Any, what: str) -> float:
     if not math.isfinite(out):
         raise EvalInvalidError(f"{what}: 非有限值：{value!r}")
     return out
+
+
+def _validate_head_mapping_args(groups: int, rank: int) -> int:
+    if not isinstance(groups, int) or isinstance(groups, bool) or groups <= 0:
+        raise EvalInvalidError(f"GDN head 映射 groups 非法：{groups!r}")
+    if not isinstance(rank, int) or isinstance(rank, bool) or rank <= 0:
+        raise EvalInvalidError(f"GDN head 映射 rank 非法：{rank!r}")
+    if rank % groups != 0:
+        raise EvalInvalidError(
+            f"GDN head 映射 rank={rank} 不能被 groups={groups} 整除"
+        )
+    return rank // groups
+
+
+def _validate_head_index(head: int, rank: int, name: str) -> int:
+    if not isinstance(head, int) or isinstance(head, bool):
+        raise EvalInvalidError(f"{name} 必须为整数：{head!r}")
+    if not 0 <= head < rank:
+        raise EvalInvalidError(f"{name}={head} 超出 [0, {rank})")
+    return head
+
+
+def hf_to_yuuka_head(
+    h_hf: int,
+    groups: int = GDN_HEAD_GROUPS,
+    rank: int = GDN_HEAD_RANK,
+) -> int:
+    """Map Hugging Face GDN head index to yuuka head index (4B: repeat=2)."""
+    repeat = _validate_head_mapping_args(groups, rank)
+    h_hf = _validate_head_index(h_hf, rank, "h_hf")
+    return (h_hf % repeat) * groups + (h_hf // repeat)
+
+
+def yuuka_to_hf_head(
+    h_yuuka: int,
+    groups: int = GDN_HEAD_GROUPS,
+    rank: int = GDN_HEAD_RANK,
+) -> int:
+    """Map yuuka GDN head index back to Hugging Face head index."""
+    repeat = _validate_head_mapping_args(groups, rank)
+    h_yuuka = _validate_head_index(h_yuuka, rank, "h_yuuka")
+    return (h_yuuka % groups) * repeat + (h_yuuka // groups)
+
+
+def head_mapping_metadata(
+    groups: int = GDN_HEAD_GROUPS,
+    rank: int = GDN_HEAD_RANK,
+) -> Dict[str, Any]:
+    repeat = _validate_head_mapping_args(groups, rank)
+    return {
+        "formula": {
+            "hf_to_yuuka": "(h_hf % repeat) * groups + (h_hf // repeat)",
+            "yuuka_to_hf": "(h_yuuka % groups) * repeat + (h_yuuka // groups)",
+        },
+        "groups": groups,
+        "rank": rank,
+        "repeat": repeat,
+        "source": (
+            "Qwen3.5-4B manifest.model.config: SSMGroupCount=16, "
+            "SSMTimeStepRank=32; yuuka backend/cpu/gdn.go:72 kh := h % groups; "
+            "HF Transformers repeat_interleave(repeat)"
+        ),
+    }
+
+
+def validate_gdn_head_config(
+    config: Any,
+    what: str = "model.config",
+    groups: int = GDN_HEAD_GROUPS,
+    rank: int = GDN_HEAD_RANK,
+) -> Dict[str, Any]:
+    """Require loaded model config to match the frozen 4B GDN head layout."""
+    _validate_head_mapping_args(groups, rank)
+    if not isinstance(config, Mapping):
+        raise EvalInvalidError(f"{what}: 缺少模型 config，无法核对 GDN 头布局")
+    expected = {"SSMGroupCount": groups, "SSMTimeStepRank": rank}
+    for key, want in expected.items():
+        got = config.get(key)
+        if not isinstance(got, int) or isinstance(got, bool) or got != want:
+            raise EvalInvalidError(
+                f"{what}: {key}={got!r} 与 GDN 头布局要求 {want} 不符"
+            )
+    return head_mapping_metadata(groups, rank)
+
+
+def _pearson(xs: Sequence[float], ys: Sequence[float], what: str) -> float:
+    if len(xs) != len(ys) or len(xs) < 2:
+        raise EvalInvalidError(f"{what}: Pearson 样本长度非法：{len(xs)} vs {len(ys)}")
+    n = len(xs)
+    mx = math.fsum(xs) / n
+    my = math.fsum(ys) / n
+    num = math.fsum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = math.sqrt(math.fsum((x - mx) ** 2 for x in xs))
+    dy = math.sqrt(math.fsum((y - my) ** 2 for y in ys))
+    if dx == 0.0 or dy == 0.0:
+        raise EvalInvalidError(f"{what}: Pearson 相关系数分母为 0")
+    out = num / (dx * dy)
+    if not math.isfinite(out):
+        raise EvalInvalidError(f"{what}: Pearson 相关系数非有限：{out!r}")
+    return float(out)
+
+
+def compute_head_mapping_guard(
+    r1_states: Sequence[Mapping[str, Any]],
+    r0_distance_states: Mapping[Tuple[int, int], Mapping[str, float]],
+    *,
+    case_id: str = R0_DISTANCE_GUARD_CASE_ID,
+    groups: int = GDN_HEAD_GROUPS,
+    rank: int = GDN_HEAD_RANK,
+) -> Dict[str, Any]:
+    """Verify yuuka->HF head permutation against R0 distance states (768 heads)."""
+    _validate_head_mapping_args(groups, rank)
+    if len(r0_distance_states) != GDN_HEADS_PER_CASE:
+        raise EvalInvalidError(
+            f"R0 distance 守卫头数 {len(r0_distance_states)} != {GDN_HEADS_PER_CASE}"
+        )
+    r1: Dict[Tuple[int, int], Tuple[float, float]] = {}
+    for row in r1_states:
+        if str(row.get("case_id")) != case_id or row.get("channel") != "gdn":
+            continue
+        layer, head = int(row["layer"]), int(row["head"])
+        _validate_head_index(head, rank, "states.head")
+        if (layer, head) in r1:
+            raise EvalInvalidError(f"R1 distance 守卫存在重复头：({layer}, {head})")
+        den = _finite(row["den"], f"R1 distance den ({layer},{head})")
+        rel = _finite(row["rel"], f"R1 distance rel ({layer},{head})")
+        r1[(layer, head)] = (den, rel)
+    if len(r1) != GDN_HEADS_PER_CASE:
+        raise EvalInvalidError(
+            f"R1 distance 守卫头数 {len(r1)} != {GDN_HEADS_PER_CASE}"
+        )
+    r0: Dict[Tuple[int, int], Tuple[float, float]] = {}
+    for key, value in r0_distance_states.items():
+        if not isinstance(key, tuple) or len(key) != 2:
+            raise EvalInvalidError(f"R0 distance 守卫键非法：{key!r}")
+        layer, head = int(key[0]), int(key[1])
+        _validate_head_index(head, rank, "R0 distance head")
+        r0[(layer, head)] = (
+            _finite(value["den"], f"R0 distance den ({layer},{head})"),
+            _finite(value["rel"], f"R0 distance rel ({layer},{head})"),
+        )
+    if len(r0) != GDN_HEADS_PER_CASE:
+        raise EvalInvalidError(
+            f"R0 distance 守卫头数 {len(r0)} != {GDN_HEADS_PER_CASE}"
+        )
+    for layer, head in r1:
+        mapped_head = yuuka_to_hf_head(head, groups, rank)
+        if (layer, head) not in r0 or (layer, mapped_head) not in r0:
+            raise EvalInvalidError(
+                f"R0 distance 守卫缺少头：layer={layer}, head={head}"
+            )
+    keys = sorted(r1)
+    corr_den_raw = _pearson(
+        [r1[k][0] for k in keys], [r0[k][0] for k in keys], "corr_den_raw"
+    )
+    corr_rel_raw = _pearson(
+        [r1[k][1] for k in keys], [r0[k][1] for k in keys], "corr_rel_raw"
+    )
+    corr_den_mapped = _pearson(
+        [r1[k][0] for k in keys],
+        [r0[(k[0], yuuka_to_hf_head(k[1], groups, rank))][0] for k in keys],
+        "corr_den_mapped",
+    )
+    corr_rel_mapped = _pearson(
+        [r1[k][1] for k in keys],
+        [r0[(k[0], yuuka_to_hf_head(k[1], groups, rank))][1] for k in keys],
+        "corr_rel_mapped",
+    )
+    if corr_den_mapped <= HEAD_MAPPING_DEN_CORR_MIN:
+        raise EvalInvalidError(
+            f"头号映射守卫失败：corr_den_mapped={corr_den_mapped:.6f} "
+            f"<= {HEAD_MAPPING_DEN_CORR_MIN}"
+        )
+    if corr_den_mapped <= corr_den_raw:
+        raise EvalInvalidError(
+            f"头号映射守卫失败：corr_den_mapped={corr_den_mapped:.6f} "
+            f"<= corr_den_raw={corr_den_raw:.6f}"
+        )
+    return {
+        "case_id": case_id,
+        "n_heads": len(keys),
+        "corr_den": corr_den_mapped,
+        "corr_rel": corr_rel_mapped,
+        "corr_den_raw": corr_den_raw,
+        "corr_den_mapped": corr_den_mapped,
+        "corr_rel_raw": corr_rel_raw,
+        "corr_rel_mapped": corr_rel_mapped,
+        "threshold_den": HEAD_MAPPING_DEN_CORR_MIN,
+        "mapped_corr_den_gt_threshold": True,
+        "mapped_corr_den_gt_raw": True,
+        "passed": True,
+    }
 
 
 def _mean(values: Sequence[float]) -> Optional[float]:
@@ -377,11 +574,51 @@ def _r0_d0_union(r0_root: Path) -> Tuple[set, Dict[str, str], Dict[str, Any]]:
     return heads, hashes, stats
 
 
+def _r0_distance_guard_states(
+    r0_root: Path,
+) -> Tuple[Dict[Tuple[int, int], Dict[str, float]], Dict[str, str], Dict[str, Any]]:
+    path = validation._resolve_contained_file(
+        r0_root, R0_COMPARISON_FILES["distance_states"], "r0 distance states"
+    )
+    _cols, rows = validation.read_csv_rows(path, "r0 distance states")
+    heads: Dict[Tuple[int, int], Dict[str, float]] = {}
+    for row in rows:
+        if str(row.get("case_id")) != R0_DISTANCE_GUARD_CASE_ID:
+            continue
+        if row.get("channel") != "gdn":
+            continue
+        layer, head = int(row["layer"]), int(row["head"])
+        _validate_head_index(head, GDN_HEAD_RANK, "R0 distance head")
+        key = (layer, head)
+        if key in heads:
+            raise EvalInvalidError(f"R0 distance states 重复头：{key}")
+        heads[key] = {
+            "den": _finite(row.get("den"), f"r0 distance den {key}"),
+            "rel": _finite(row.get("rel"), f"r0 distance rel {key}"),
+        }
+    if len(heads) != GDN_HEADS_PER_CASE:
+        raise EvalInvalidError(
+            f"R0 distance {R0_DISTANCE_GUARD_CASE_ID} GDN 头数 {len(heads)} "
+            f"!= {GDN_HEADS_PER_CASE}"
+        )
+    hashes = {
+        R0_COMPARISON_FILES["distance_states"]: validation.sha256_file(path),
+    }
+    stats = {
+        "case_id": R0_DISTANCE_GUARD_CASE_ID,
+        "n_heads": len(heads),
+    }
+    return heads, hashes, stats
+
+
 def load_r0_head_sets(r0_root: Path) -> Dict[str, Any]:
     r0_root = Path(r0_root)
     validation.reject_holdout_path(r0_root, "r0_root")
     behavior_union, behavior_hashes, behavior_stats = _r0_behavior_union(r0_root)
     d0_union, d0_hashes, d0_stats = _r0_d0_union(r0_root)
+    distance_states, distance_hashes, distance_stats = _r0_distance_guard_states(
+        r0_root
+    )
     intersection = behavior_union & d0_union
     return {
         "behavior_union": behavior_union,
@@ -389,7 +626,9 @@ def load_r0_head_sets(r0_root: Path) -> Dict[str, Any]:
         "intersection": intersection,
         "behavior_stats": behavior_stats,
         "d0_stats": d0_stats,
-        "hashes": {**behavior_hashes, **d0_hashes},
+        "distance_states": distance_states,
+        "distance_stats": distance_stats,
+        "hashes": {**behavior_hashes, **d0_hashes, **distance_hashes},
     }
 
 
@@ -397,7 +636,15 @@ def summarize_state_heads(
     states: Sequence[Mapping[str, Any]],
     scored_paired: Sequence[Mapping[str, Any]],
     r0_head_sets: Optional[Mapping[str, Any]] = None,
+    *,
+    head_groups: int = GDN_HEAD_GROUPS,
+    head_rank: int = GDN_HEAD_RANK,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    head_mapping = head_mapping_metadata(head_groups, head_rank)
+
+    def mapped_head(layer: int, head: int) -> Tuple[int, int]:
+        return (layer, yuuka_to_hf_head(head, head_groups, head_rank))
+
     meta: Dict[str, Mapping[str, Any]] = {}
     for row in scored_paired:
         cid = str(row["case_id"])
@@ -520,6 +767,13 @@ def summarize_state_heads(
     total_conditions = len(conditions)
     selected_any = {h for h, c in selected_counts.items() if c > 0}
     selected_all = {h for h, c in selected_counts.items() if c == total_conditions}
+    selected_high = {
+        h for h, c in selected_counts.items()
+        if c >= HIGH_PERSISTENCE_MIN_CONDITIONS
+    }
+    selected_any_hf = {mapped_head(h[0], h[1]) for h in selected_any}
+    selected_all_hf = {mapped_head(h[0], h[1]) for h in selected_all}
+    selected_high_hf = {mapped_head(h[0], h[1]) for h in selected_high}
     and_conditions = {h: set() for h in all_heads}
     for cid_key, top in selected_by_condition.items():
         for h in top:
@@ -529,28 +783,51 @@ def summarize_state_heads(
         r0_behavior = set(r0_head_sets["behavior_union"])
         r0_d0 = set(r0_head_sets["d0_union"])
         r0_intersection = set(r0_head_sets["intersection"])
+        if "distance_states" not in r0_head_sets:
+            raise EvalInvalidError(
+                "r0_head_sets 缺少 distance_states，无法执行头号映射一致性守卫"
+            )
+        mapping_guard = compute_head_mapping_guard(
+            states,
+            r0_head_sets["distance_states"],
+            groups=head_groups,
+            rank=head_rank,
+        )
         available = True
     else:
         r0_behavior, r0_d0, r0_intersection = set(), set(), set()
+        mapping_guard = None
         available = False
 
-    def overlap(a: set, b: set) -> Dict[str, Any]:
+    def overlap(
+        a: set, b: set, denominator: Optional[int] = None
+    ) -> Dict[str, Any]:
         inter = sorted(a & b)
-        return {
+        out: Dict[str, Any] = {
             "count": len(inter),
             "heads": [list(h) for h in inter],
         }
+        if denominator is not None:
+            out["denominator"] = denominator
+        return out
 
     doc_heads: Dict[str, Any] = {}
     for label, head in (("12,6", R0_HEAD_DOC_12_6), ("24,1", R0_HEAD_DOC_24_1)):
+        layer, r0_head = head
+        yuuka_head = hf_to_yuuka_head(r0_head, head_groups, head_rank)
+        r1_key = (layer, yuuka_head)
         doc_heads[label] = {
-            "layer": head[0],
-            "head": head[1],
-            "selected_conditions_count": selected_counts[head],
-            "conditions": sorted(selected_conditions[head]),
-            "selected_any": head in selected_any,
-            "selected_all_conditions": head in selected_all,
-            "in_r1_union": head in selected_any,
+            "label": label,
+            "layer": layer,
+            "r0_head": r0_head,
+            "head": yuuka_head,
+            "yuuka_head": yuuka_head,
+            "hf_head": r0_head,
+            "selected_conditions_count": selected_counts[r1_key],
+            "conditions": sorted(selected_conditions[r1_key]),
+            "selected_any": r1_key in selected_any,
+            "selected_all_conditions": r1_key in selected_all,
+            "in_r1_union": r1_key in selected_any,
         }
     persistence = {
         "n_conditions": total_conditions,
@@ -558,15 +835,19 @@ def summarize_state_heads(
         "top_heads_per_condition": TOP_HEADS,
         "heads_selected_any": len(selected_any),
         "heads_selected_all_conditions": len(selected_all),
+        "high_persistence_threshold_conditions": HIGH_PERSISTENCE_MIN_CONDITIONS,
+        "high_persistence_heads_count": len(selected_high),
         "persistence_distribution": {
             str(k): sum(1 for h, c in selected_counts.items() if c == k)
             for k in sorted(set(selected_counts.values()))
         },
         "all_conditions_heads": [list(h) for h in sorted(selected_all)],
+        "all_conditions_heads_hf": [list(mapped_head(h[0], h[1])) for h in sorted(selected_all)],
         "top_persistent": [
             {
                 "layer": h[0],
                 "head": h[1],
+                "hf_head": mapped_head(h[0], h[1])[1],
                 "selected_conditions_count": selected_counts[h],
                 "selected_conditions_total": total_conditions,
                 "selected_in_all_conditions": h in selected_all,
@@ -577,23 +858,57 @@ def summarize_state_heads(
                 key=lambda h: (-selected_counts[h], h[0], h[1]),
             )[:50]
         ],
+        "high_persistence_heads": [
+            {
+                "layer": h[0],
+                "head": h[1],
+                "hf_head": mapped_head(h[0], h[1])[1],
+                "selected_conditions_count": selected_counts[h],
+            }
+            for h in sorted(
+                selected_high,
+                key=lambda h: (-selected_counts[h], h[0], h[1]),
+            )
+        ],
     }
     r1_comparison: Dict[str, Any] = {
         "available": available,
-        "note": "层头排名仅作为线索，不宣称因果或修复收益",
+        "note": (
+            "层头排名仅作为线索，不宣称因果或修复收益；"
+            "主比较使用 R1 yuuka 头号映射后的 hf_head 与 R0 HF 头号对齐"
+        ),
+        "head_mapping": head_mapping,
         "r1_union_size": len(selected_any),
         "r1_all_conditions_heads_count": len(selected_all),
-        "r1_union_overlap_r0_behavior_union": overlap(selected_any, r0_behavior),
-        "r1_union_overlap_r0_d0_union": overlap(selected_any, r0_d0),
+        "r1_high_persistence_threshold_conditions": HIGH_PERSISTENCE_MIN_CONDITIONS,
+        "r1_high_persistence_denominator": len(selected_high),
+        "head_mapping_guard": mapping_guard,
+        "r1_high_persistence_overlap_r0_behavior_union": overlap(
+            selected_high_hf, r0_behavior, len(selected_high)
+        ),
+        "r1_high_persistence_overlap_r0_d0_union": overlap(
+            selected_high_hf, r0_d0, len(selected_high)
+        ),
+        "r1_high_persistence_overlap_r0_d0_behavior_intersection": overlap(
+            selected_high_hf, r0_intersection, len(selected_high)
+        ),
+        "r1_union_overlap_r0_behavior_union": overlap(
+            selected_any_hf, r0_behavior, len(selected_any)
+        ),
+        "r1_union_overlap_r0_d0_union": overlap(
+            selected_any_hf, r0_d0, len(selected_any)
+        ),
         "r1_union_overlap_r0_d0_behavior_intersection": overlap(
-            selected_any, r0_intersection
+            selected_any_hf, r0_intersection, len(selected_any)
         ),
         "r1_all_conditions_overlap_r0_behavior_union": overlap(
-            selected_all, r0_behavior
+            selected_all_hf, r0_behavior, len(selected_all)
         ),
-        "r1_all_conditions_overlap_r0_d0_union": overlap(selected_all, r0_d0),
+        "r1_all_conditions_overlap_r0_d0_union": overlap(
+            selected_all_hf, r0_d0, len(selected_all)
+        ),
         "r1_all_conditions_overlap_r0_d0_behavior_intersection": overlap(
-            selected_all, r0_intersection
+            selected_all_hf, r0_intersection, len(selected_all)
         ),
     }
     if available:
@@ -604,7 +919,26 @@ def summarize_state_heads(
             "r0_source_hashes": dict(r0_head_sets.get("hashes", {})),
             "r0_behavior_stats": dict(r0_head_sets.get("behavior_stats", {})),
             "r0_d0_stats": dict(r0_head_sets.get("d0_stats", {})),
+            "r0_distance_guard_stats": dict(r0_head_sets.get("distance_stats", {})),
         })
+        raw_reference: Dict[str, Any] = {
+            "note": "未映射裸编号对照，仅作参考，不作主结论",
+        }
+        for label, r0_set in (
+            ("r0_behavior_union", r0_behavior),
+            ("r0_d0_union", r0_d0),
+            ("r0_d0_behavior_intersection", r0_intersection),
+        ):
+            raw_reference[f"r1_union_overlap_{label}"] = overlap(
+                selected_any, r0_set, len(selected_any)
+            )
+            raw_reference[f"r1_high_persistence_overlap_{label}"] = overlap(
+                selected_high, r0_set, len(selected_high)
+            )
+            raw_reference[f"r1_all_conditions_overlap_{label}"] = overlap(
+                selected_all, r0_set, len(selected_all)
+            )
+        r1_comparison["unmapped_raw_reference"] = raw_reference
 
     head_rows: List[Dict[str, Any]] = []
     for cid_key in sorted(selected_by_condition):
@@ -614,6 +948,7 @@ def summarize_state_heads(
         top = selected_by_condition[cid_key]
         for h in sorted(all_heads):
             layer, head = h
+            mapped = mapped_head(layer, head)
             head_rows.append({
                 "condition_id": cid_key,
                 "kind": info["kind"],
@@ -625,17 +960,18 @@ def summarize_state_heads(
                 "n_tasks": info["n_tasks"],
                 "layer": layer,
                 "head": head,
+                "hf_head": mapped[1],
                 "rank": ranks[h],
                 "median_rel": med[f"{layer}:{head}"],
                 "selected_top5": int(h in top),
                 "selected_conditions_count": selected_counts[h],
                 "selected_conditions_total": total_conditions,
                 "selected_in_all_conditions": int(h in selected_all),
-                "is_doc_head_12_6": int(h == R0_HEAD_DOC_12_6),
-                "is_doc_head_24_1": int(h == R0_HEAD_DOC_24_1),
-                "in_r0_behavior_union": int(h in r0_behavior),
-                "in_r0_d0_union": int(h in r0_d0),
-                "in_r0_d0_behavior_intersection": int(h in r0_intersection),
+                "is_doc_head_12_6": int(mapped == R0_HEAD_DOC_12_6),
+                "is_doc_head_24_1": int(mapped == R0_HEAD_DOC_24_1),
+                "in_r0_behavior_union": int(mapped in r0_behavior),
+                "in_r0_d0_union": int(mapped in r0_d0),
+                "in_r0_d0_behavior_intersection": int(mapped in r0_intersection),
             })
     conditions_out = []
     for info in conditions:
@@ -643,10 +979,12 @@ def summarize_state_heads(
         item.pop("condition_median_rel", None)
         conditions_out.append(item)
     summary = {
+        "head_mapping": head_mapping,
         "condition_definition": (
             "condition=(kind|family|direction|d)，方向为空记 (none)；"
             "每个头在任务内取 rel 中位数，再跨任务取中位数；"
-            "每个条件按 (-median_rel, layer, head) 取前 39（768 的 5% 向上取整）"
+            "每个条件按 (-median_rel, layer, head) 取前 39（768 的 5% 向上取整）；"
+            "R1 原始 head 为 yuuka 头号，对照前映射为 hf_head"
         ),
         "conditions": conditions_out,
         "persistence": persistence,

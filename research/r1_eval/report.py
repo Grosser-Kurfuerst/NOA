@@ -143,6 +143,10 @@ def render_report(
         "`G=E_D-E_C`，`I=E_D-E_B-E_C+E_A`。"
     )
     lines.append("- 不设 `±τKL` 分类或显著性阈值；上表保留原始连续值、正负计数与实际 `A` 基准状态。")
+    lines.append(
+        "- `kl_D→add`、`kl_A→add` 分别展示已有加性 KL 指标 `kl_D_to_add`、`kl_A_to_add`；"
+        "`clamps` 仅如实输出 `r1lab` 记录的 `negative_clamps` 总计数，不推断具体指标列。"
+    )
     lines.append("")
 
     # Behavior results.
@@ -289,21 +293,39 @@ def render_report(
     lines.append("## 6. 状态层头汇总与 R0 对照（仅作线索，不宣称因果）")
     lines.append("")
     lines.append(f"- 条件定义：{state_summary['condition_definition']}")
+    head_mapping = (
+        state_summary.get("head_mapping")
+        or summary_metrics.get("head_mapping")
+        or {}
+    )
+    if head_mapping:
+        formula = head_mapping.get("formula", {})
+        lines.append(
+            f"- 头号映射：R1 `states.csv` 原始 `head` 为 yuuka GDN 头号，"
+            f"R0 原始 `head` 为 HF 头号；`groups={head_mapping.get('groups')}`、"
+            f"`rank={head_mapping.get('rank')}`、`repeat={head_mapping.get('repeat')}`；"
+            f"HF→yuuka `{formula.get('hf_to_yuuka', '')}`，"
+            f"yuuka→HF `{formula.get('yuuka_to_hf', '')}`。"
+        )
+        lines.append(f"- 映射出处：{head_mapping.get('source', '')}")
     pers = state_summary["persistence"]
     lines.append(
         f"- 条件数：{pers['n_conditions']}；总头数：{pers['total_heads']}；"
-        f"曾入选头数：{pers['heads_selected_any']}；全部条件入选：{pers['heads_selected_all_conditions']}"
+        f"曾入选头数：{pers['heads_selected_any']}；全部条件入选：{pers['heads_selected_all_conditions']}；"
+        f"R1 ≥{pers.get('high_persistence_threshold_conditions')}/{pers['n_conditions']} "
+        f"高持久头数：{pers.get('high_persistence_heads_count')}"
     )
     lines.append("")
     top_head_rows = [
         [
-            h["layer"], h["head"], h["selected_conditions_count"],
+            h["layer"], h["head"], h.get("hf_head"),
+            h["selected_conditions_count"],
             h["selected_conditions_total"], int(h["selected_in_all_conditions"]),
         ]
         for h in pers["top_persistent"][:10]
     ]
     lines.append(_table(
-        ["layer", "head", "入选条件次数", "总条件数", "全部条件入选"],
+        ["layer", "yuuka_head", "hf_head", "入选条件次数", "总条件数", "全部条件入选"],
         top_head_rows,
     ))
     lines.append("")
@@ -311,17 +333,40 @@ def render_report(
     for label in ("12,6", "24,1"):
         item = state_summary["doc_heads"][label]
         doc_rows.append([
-            label, item["selected_conditions_count"],
+            label, item.get("yuuka_head", item.get("head")), item.get("hf_head"),
+            item["selected_conditions_count"],
             int(item["selected_any"]), int(item["selected_all_conditions"]),
-            ", ".join(item["conditions"]) or "-",
+            _text(", ".join(item["conditions"])) or "-",
         ])
     lines.append(_table(
-        ["R0 文档头 (layer,head)", "R1 入选次数", "R1 曾入选", "R1 全部条件入选", "条件列表"],
+        [
+            "R0 文档头 (layer,hf_head)", "yuuka_head", "hf_head",
+            "R1 入选次数", "R1 曾入选", "R1 全部条件入选", "条件列表",
+        ],
         doc_rows,
     ))
     lines.append("")
     r0cmp = state_summary["r0_comparison"]
     if r0cmp.get("available"):
+        guard = r0cmp.get("head_mapping_guard") or {}
+        if guard:
+            lines.append(
+                f"- 映射一致性守卫（{guard.get('case_id')}，{guard.get('n_heads')} 头）："
+                f"`corr_den` 裸编号={_fmt(guard.get('corr_den_raw'), 6)}，"
+                f"映射后={_fmt(guard.get('corr_den_mapped'), 6)}；"
+                f"`corr_rel` 裸编号={_fmt(guard.get('corr_rel_raw'), 6)}，"
+                f"映射后={_fmt(guard.get('corr_rel_mapped'), 6)}；"
+                f"阈值={_fmt(guard.get('threshold_den'))}，断言通过。"
+            )
+            lines.append("")
+        lines.append(
+            f"- 映射后 R1 高持久头定义：入选条件数 ≥ "
+            f"{r0cmp.get('r1_high_persistence_threshold_conditions')}/"
+            f"{pers['n_conditions']}；R1 高持久头数（分母）= "
+            f"{r0cmp.get('r1_high_persistence_denominator')}；"
+            f"R1 全条件头数 = {r0cmp.get('r1_all_conditions_heads_count')}。"
+        )
+        lines.append("")
         overlap_rows = []
         for label, key in (
             ("R0 Behavior 并集", "r0_behavior_union"),
@@ -329,18 +374,52 @@ def render_report(
             ("R0 D0∩Behavior", "r0_d0_behavior_intersection"),
         ):
             union_ov = r0cmp[f"r1_union_overlap_{key}"]
+            high_ov = r0cmp[f"r1_high_persistence_overlap_{key}"]
             all_ov = r0cmp[f"r1_all_conditions_overlap_{key}"]
             overlap_rows.append([
                 label,
                 r0cmp.get(f"{key}_size", "NA"),
-                union_ov["count"], ", ".join(f"({a},{b})" for a, b in union_ov["heads"][:15]) or "-",
-                all_ov["count"], ", ".join(f"({a},{b})" for a, b in all_ov["heads"][:15]) or "-",
+                f"{union_ov['count']}/{union_ov.get('denominator', r0cmp.get('r1_union_size'))}",
+                ", ".join(f"({a},{b})" for a, b in union_ov["heads"][:15]) or "-",
+                f"{high_ov['count']}/{high_ov.get('denominator', r0cmp.get('r1_high_persistence_denominator'))}",
+                ", ".join(f"({a},{b})" for a, b in high_ov["heads"][:15]) or "-",
+                f"{all_ov['count']}/{all_ov.get('denominator', r0cmp.get('r1_all_conditions_heads_count'))}",
+                ", ".join(f"({a},{b})" for a, b in all_ov["heads"][:15]) or "-",
             ])
         lines.append(_table(
-            ["R0 集合", "R0 大小", "与 R1 入选并集重合", "重合头（前15）", "与 R1 全条件头重合", "重合头（前15）"],
+            [
+                "R0 集合（映射对齐后）", "R0 大小",
+                "R1 入选并集重合", "重合头 HF（前15）",
+                "R1 ≥10/13 高持久头命中", "高持久命中头 HF（前15）",
+                "R1 全条件头命中", "全条件头 HF（前15）",
+            ],
             overlap_rows,
         ))
         lines.append("")
+        raw = r0cmp.get("unmapped_raw_reference")
+        if raw:
+            raw_rows = []
+            for label, key in (
+                ("R0 Behavior 并集", "r0_behavior_union"),
+                ("R0 D0 并集", "r0_d0_union"),
+                ("R0 D0∩Behavior", "r0_d0_behavior_intersection"),
+            ):
+                u = raw[f"r1_union_overlap_{key}"]
+                h = raw[f"r1_high_persistence_overlap_{key}"]
+                a = raw[f"r1_all_conditions_overlap_{key}"]
+                raw_rows.append([
+                    label,
+                    f"{u['count']}/{u.get('denominator', 'NA')}",
+                    f"{h['count']}/{h.get('denominator', 'NA')}",
+                    f"{a['count']}/{a.get('denominator', 'NA')}",
+                ])
+            lines.append(_table(
+                ["R0 集合（未映射裸编号，仅参考）", "并集重合", "≥10/13 高持久头命中", "全条件头命中"],
+                raw_rows,
+            ))
+            lines.append("")
+            lines.append("- 上表为未映射裸编号对照参考，主结论与正文均使用映射对齐后的 `hf_head` 结果。")
+            lines.append("")
     lines.append("- 状态层头排名只用于后续干预线索；不能据排名断言某个头导致回答错误，也未实现局部修复原型。")
     lines.append("")
 
