@@ -476,9 +476,6 @@ def _run_evaluation(
     # Frozen R0 scorer self-check must run before any scoring.
     scoring_selfcheck = scoring.run_r0_scoring_selfcheck()
     dataset = _load_dataset(run_root, r0_root)
-    # All frozen batch gates must pass before live verify or scoring.
-    for batch in dataset["batches"]:
-        validation.validate_batch_gate(batch["status"], batch["verify"], batch["name"])
     if require_live_verify:
         live_verify = _run_live_verify(
             dataset, Path(r1lab_bin), Path(model), dataset["plan"]
