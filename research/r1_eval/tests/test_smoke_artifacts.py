@@ -122,18 +122,24 @@ class SmokeArtifactsTests(unittest.TestCase):
 
     def test_evaluate_rejects_existing_output_and_holdout_paths(self):
         with self.assertRaises(EvalOutputExistsError):
-            evaluate._validate_out_path(self.smoke_root, self.smoke_root / "smoke-zero")
+            evaluate._validate_out_path(self.smoke_root, self.r0_root, self.smoke_root / "smoke-zero")
         with tempfile.TemporaryDirectory() as td:
             existing = Path(td) / "eval"
             existing.mkdir()
             with self.assertRaises(EvalOutputExistsError):
-                evaluate._validate_out_path(self.smoke_root, existing)
+                evaluate._validate_out_path(self.smoke_root, self.r0_root, existing)
         with self.assertRaises(EvalInvalidError):
             evaluate.run_evaluation(
                 self.smoke_root,
                 self.r0_root / "c" / "holdout.jsonl",
                 Path(os.environ.get("TMPDIR", "/tmp")) / "r1-eval-should-not-exist",
             )
+        with self.assertRaises(EvalInvalidError):
+            evaluate._validate_out_path(
+                self.smoke_root, self.r0_root, self.smoke_root / "selfcheck-f16" / "sub"
+            )
+        with self.assertRaises(EvalInvalidError):
+            evaluate._validate_out_path(self.smoke_root, self.r0_root, self.r0_root / "sub")
         # Never create the output path when refusing.
         self.assertFalse((Path(os.environ.get("TMPDIR", "/tmp")) / "r1-eval-should-not-exist").exists())
 

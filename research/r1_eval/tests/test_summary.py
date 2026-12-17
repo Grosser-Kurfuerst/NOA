@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import tempfile
 import unittest
@@ -107,7 +108,65 @@ class SummaryTests(unittest.TestCase):
         self.assertAlmostEqual(stratum["metrics"]["G"]["mean"], 0.2)
         self.assertEqual(stratum["g_sign_counts"]["positive"], 2)
         self.assertEqual(stratum["top1_mismatch"]["C"]["mismatch_numerator"], 2)
+        self.assertEqual(stratum["answers"]["error_rate_effects"], None)
+        self.assertEqual(stratum["answers"]["error_rate_bootstrap_ci"], None)
         self.assertEqual(stratum["negative_clamps"]["sum"], 0)
+
+    def test_error_rate_dual_channel_effects(self):
+        behavior_rows = []
+        for i in range(1, 7):
+            task = f"t{(i + 1) // 2}"
+            wrong_b = i == 1
+            wrong_d = i <= 4
+            behavior_rows.append(_paired_row(
+                f"b{i}", task, batch="behavior", kind="BEHAVIOR",
+                delta=128, d=256, position="behavior", family="language",
+                direction="en_to_zh", scored=True, scoring_kind="behavior",
+                correct=(1, 0 if wrong_b else 1, 1, 0 if wrong_d else 1),
+                old_rule_hit=(0, 0, 0, 0),
+            ))
+        s = summary.summarize_stratum(
+            behavior_rows, "source_batch", "run-behavior", seed=42, reps=50
+        )
+        er = s["answers"]["error_rate_by_group"]
+        self.assertEqual([er[g]["numerator"] for g in GROUPS], [0, 1, 0, 4])
+        self.assertEqual([er[g]["denominator"] for g in GROUPS], [6, 6, 6, 6])
+        eff = s["answers"]["error_rate_effects"]
+        self.assertAlmostEqual(eff["interaction"], 0.5)
+        self.assertAlmostEqual(eff["G"], 2 / 3)
+        self.assertAlmostEqual(eff["M_KV"], 5 / 12)
+        self.assertAlmostEqual(eff["M_S"], 0.25)
+        boot = s["answers"]["error_rate_bootstrap_ci"]
+        self.assertTrue(boot["estimable"])
+        self.assertEqual(boot["status"], "ok")
+        self.assertEqual((boot["seed"], boot["reps"]), (42, 50))
+        for metric in ("M_KV", "M_S", "interaction", "G"):
+            self.assertIn(metric, boot["metrics"])
+            self.assertLessEqual(
+                boot["metrics"][metric]["low"], boot["metrics"][metric]["high"]
+            )
+        single = summary.summarize_stratum(
+            behavior_rows[:2], "source_batch", "single", seed=42, reps=50
+        )["answers"]["error_rate_bootstrap_ci"]
+        self.assertEqual(single["status"], "not_estimable_single_task")
+
+        c_rows = [
+            _paired_row(
+                "c1", "ct1", batch="c", kind="RETRACT", scored=True,
+                correct=(1, 0, 0, 0),
+            ),
+            _paired_row(
+                "c2", "ct2", batch="c", kind="EVICT", scored=True,
+                correct=(1, 1, 1, 1),
+            ),
+        ]
+        c_eff = summary.summarize_stratum(
+            c_rows, "source_batch", "run-c", seed=42, reps=50
+        )["answers"]["error_rate_effects"]
+        self.assertAlmostEqual(c_eff["interaction"], -0.5)
+        self.assertAlmostEqual(c_eff["G"], 0.0)
+        self.assertAlmostEqual(c_eff["M_KV"], 0.25)
+        self.assertAlmostEqual(c_eff["M_S"], 0.25)
 
     def test_strata_scopes_raw_counts_and_answers(self):
         rows = [
@@ -290,6 +349,9 @@ class SummaryTests(unittest.TestCase):
         r0_sets = {
             "behavior_union": {(12, 6), (1, 1), (24, 1)},
             "d0_union": {(12, 6), (2, 2)},
+            "d0_union_all": {(12, 6), (2, 2)},
+            "d0_strict_high_rank": {(12, 6)},
+            "d0_strict_and_behavior": {(12, 6)},
             "intersection": {(12, 6)},
             "distance_states": r0_distance_states,
             "distance_stats": {"case_id": guard_cid, "n_heads": 768},
@@ -332,6 +394,9 @@ class SummaryTests(unittest.TestCase):
             [[12, 6]],
         )
         self.assertEqual(cmp["r0_d0_behavior_intersection_size"], 1)
+        self.assertEqual(cmp["d0_union_all"]["size"], 2)
+        self.assertEqual(cmp["d0_strict_high_rank"]["size"], 1)
+        self.assertEqual(cmp["d0_strict_and_behavior"]["size"], 1)
         self.assertEqual(cmp["r1_high_persistence_denominator"], 0)
         self.assertIn("unmapped_raw_reference", cmp)
         guard = cmp["head_mapping_guard"]
@@ -344,11 +409,21 @@ class SummaryTests(unittest.TestCase):
             root = Path(td)
             (root / "d").mkdir()
             (root / "supplement" / "behavior").mkdir(parents=True)
-            with (root / "d" / "h_heads.csv").open("w", newline="", encoding="utf-8") as f:
-                w = csv.DictWriter(f, fieldnames=["kind", "layer", "head"])
-                w.writeheader()
-                w.writerow({"kind": "EVICT", "layer": 12, "head": 6})
-                w.writerow({"kind": "RETRACT", "layer": 4, "head": 5})
+            h_heads_bytes = (
+                "kind,layer,head,raw_intersection_count\n"
+                "EVICT,12,6,10\nRETRACT,4,5,10\nEVICT,9,9,3\n"
+            ).encode("utf-8")
+            (root / "d" / "h_heads.csv").write_bytes(h_heads_bytes)
+            h_sha = hashlib.sha256(h_heads_bytes).hexdigest()
+            decision = {"artifacts": {"h_heads.csv": h_sha}, "h": {"task_count": 10}}
+            decision_bytes = json.dumps(decision).encode("utf-8")
+            (root / "d" / "decision.json").write_bytes(decision_bytes)
+            (root / "d" / "status.json").write_text(json.dumps({
+                "artifacts": {
+                    "h_heads.csv": h_sha,
+                    "decision.json": hashlib.sha256(decision_bytes).hexdigest(),
+                }
+            }), encoding="utf-8")
             cases = [
                 {"case_id": "b1", "split": "explore", "task_id": "bh00", "family": "language", "direction": "en_to_zh", "d": 256},
                 {"case_id": "b2", "split": "explore", "task_id": "bh01", "family": "language", "direction": "zh_to_en", "d": 256},
@@ -383,11 +458,16 @@ class SummaryTests(unittest.TestCase):
                             "num": rel, "den": 1.0, "rel": rel,
                         })
             loaded = summary.load_r0_head_sets(root)
-            self.assertEqual(loaded["d0_union"], {(12, 6), (4, 5)})
+            self.assertEqual(loaded["d0_union"], {(12, 6), (4, 5), (9, 9)})
+            self.assertEqual(loaded["d0_union_all"], {(12, 6), (4, 5), (9, 9)})
+            self.assertEqual(loaded["d0_strict_high_rank"], {(12, 6), (4, 5)})
+            self.assertEqual(loaded["d0_strict_and_behavior"], {(12, 6), (4, 5)})
             self.assertEqual(loaded["behavior_union"], {(12, 6), (4, 5), (1, 1)})
             self.assertEqual(loaded["intersection"], {(12, 6), (4, 5)})
             self.assertEqual(len(loaded["distance_states"]), 768)
             self.assertIn("d/h_heads.csv", loaded["hashes"])
+            self.assertIn("d/decision.json", loaded["hashes"])
+            self.assertIn("d/status.json", loaded["hashes"])
             self.assertIn("b/distance/states.csv", loaded["hashes"])
             holdout = root / "c" / "holdout.jsonl"
             holdout.parent.mkdir()

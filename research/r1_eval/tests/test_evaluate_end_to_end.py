@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,9 +19,10 @@ from r1_eval.constants import (
     EXPECTED_BEHAVIOR_CASES,
     EXPECTED_C_CASES,
     EXPECTED_CASE_IDS,
+    EXPECTED_MODEL_SHA256,
     EXPECTED_YUUKA_COMMIT,
 )
-from r1_eval.errors import EvalOutputExistsError
+from r1_eval.errors import EvalInvalidError, EvalOutputExistsError
 
 GROUPS = ("A", "B", "C", "D")
 LAYERS = list(range(23)) + [24]
@@ -99,11 +101,16 @@ def _build_fixture(td: Path):
         ]
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         source_hashes[rel] = _sha(path.read_bytes())
-    # Plan
+    # Source manifest and plan hash chain.
+    source_manifest = "".join(
+        f"{source_hashes[rel]}  {rel}\n" for rel in sorted(source_hashes)
+    )
+    (run_root / "source-sha256.txt").write_text(source_manifest, encoding="utf-8")
+    source_sha = _sha(source_manifest.encode("utf-8"))
     plan = {
         "schema_version": "r1-1b-frozen-plan-v1",
         "run_id": run_root.name,
-        "source_sha256": "a" * 64,
+        "source_sha256": source_sha,
         "yuuka_commit": EXPECTED_YUUKA_COMMIT,
         "kv_format": "f16",
         "share_prefix": False,
@@ -114,7 +121,7 @@ def _build_fixture(td: Path):
         "total_budget_seconds": 36000,
         "model": {
             "path": "/models/test.gguf",
-            "sha256": "b" * 64,
+            "sha256": EXPECTED_MODEL_SHA256,
         },
         "sources": [{"path": rel, "sha256": sha} for rel, sha in source_hashes.items()],
         "batches": [
@@ -126,9 +133,24 @@ def _build_fixture(td: Path):
         ],
         "case_ids": list(EXPECTED_CASE_IDS),
     }
-    (run_root / "r1-1b-frozen-plan.json").write_text(
-        json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    plan_path = run_root / "r1-1b-frozen-plan.json"
+    plan_bytes = (json.dumps(plan, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    plan_path.write_bytes(plan_bytes)
+    (run_root / "r1-1b-frozen-plan.sha256").write_text(
+        f"{_sha(plan_bytes)}  {plan_path}\n", encoding="utf-8"
     )
+    selfcheck_dir = run_root / "selfcheck-f16"
+    selfcheck_dir.mkdir()
+    (selfcheck_dir / "status.json").write_text(
+        json.dumps({"status": "pass", "failures": []}), encoding="utf-8"
+    )
+    thresholds_path = selfcheck_dir / "thresholds.json"
+    thresholds_bytes = json.dumps({
+        "noa_source_sha256": source_sha,
+        "model_sha256": EXPECTED_MODEL_SHA256,
+    }).encode("utf-8")
+    thresholds_path.write_bytes(thresholds_bytes)
+    thresholds_sha = _sha(thresholds_bytes)
     # Run batches
     paired_columns = [
         "task_id", "case_id", "kind", "delta", "d", "position", "family",
@@ -156,7 +178,7 @@ def _build_fixture(td: Path):
             "stage": "run",
             "run_id": run_root.name,
             "model": {
-                "path": "/models/test.gguf", "sha256": "b" * 64,
+                "path": "/models/test.gguf", "sha256": EXPECTED_MODEL_SHA256,
                 "config": {"SSMGroupCount": 16, "SSMTimeStepRank": 32},
             },
             "tokenizer": {"model": "test", "pre": "test", "vocab": 16, "eos": 99},
@@ -174,12 +196,11 @@ def _build_fixture(td: Path):
                 "case_ids": case_ids,
                 "count": len(case_ids),
             },
-            "thresholds": {"path": "thresholds.json", "sha256": "c" * 64},
+            "thresholds": {
+                "path": str(thresholds_path), "sha256": thresholds_sha,
+            },
             "artifact_sha256": {},
         }
-        (bdir / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
         groups = []
         paired_rows = []
         state_rows = []
@@ -191,7 +212,7 @@ def _build_fixture(td: Path):
                 if mode == "generate":
                     if case["kind"] == "BEHAVIOR":
                         if g == "D":
-                            text = case["stale"]
+                            text = "Red" if cid.startswith("bh00") else case["stale"]
                         else:
                             text = case["gold"]
                     else:
@@ -300,6 +321,20 @@ def _build_fixture(td: Path):
         (bdir / "logits_index.json").write_text(
             json.dumps(logits_index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
+        artifact_hashes = {}
+        for p in sorted(bdir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(bdir).as_posix()
+            if rel in ("manifest.json", "status.json"):
+                continue
+            artifact_hashes[rel] = _sha(p.read_bytes())
+        manifest["artifact_sha256"] = artifact_hashes
+        (bdir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        status_artifacts = dict(artifact_hashes)
+        status_artifacts["manifest.json"] = _sha((bdir / "manifest.json").read_bytes())
         status = {
             "status": "pass", "failures": [],
             "counts": {
@@ -308,11 +343,27 @@ def _build_fixture(td: Path):
                 "expected_state_rows": len(case_ids) * 792,
                 "logit_files": len(logits_index),
             },
+            "artifacts": status_artifacts,
         }
         (bdir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+        recomputed = {}
+        for row in paired_rows:
+            entry = {
+                k: row[k]
+                for k in (
+                    "kl_A", "kl_B", "kl_C", "kl_D", "G", "interaction",
+                    "kl_D_to_add", "kl_A_to_add",
+                )
+            }
+            entry["negative_clamps"] = row["negative_clamps"]
+            recomputed[row["case_id"]] = entry
+        checks = {"all_files": True, "metrics": True}
+        if name == "run-distance":
+            checks["replay_consistency"] = True
         verify = {
             "status": "pass", "mismatches": [],
-            "checks": {"all_files": True, "metrics": True},
+            "checks": checks,
+            "recomputed": recomputed,
         }
         (run_root / f"verify-{name}.json").write_text(json.dumps(verify), encoding="utf-8")
 
@@ -395,11 +446,29 @@ def _build_fixture(td: Path):
                         "eos_hit": 1, "normalized_answer": text,
                     }
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    # R0 head comparison files.
+    # R0 head comparison files (D0 has decision/status hash chain and wide/strict rows).
     (r0 / "d").mkdir(parents=True, exist_ok=True)
-    (r0 / "d" / "h_heads.csv").write_text(
-        "kind,layer,head\nEVICT,12,6\nRETRACT,24,1\n", encoding="utf-8"
-    )
+    h_heads_bytes = (
+        "kind,layer,head,raw_intersection_count\n"
+        "EVICT,12,6,10\n"
+        "RETRACT,24,1,10\n"
+        "EVICT,5,5,4\n"
+    ).encode("utf-8")
+    (r0 / "d" / "h_heads.csv").write_bytes(h_heads_bytes)
+    h_heads_sha = _sha(h_heads_bytes)
+    decision = {
+        "artifacts": {"h_heads.csv": h_heads_sha},
+        "h": {"task_count": 10},
+    }
+    decision_bytes = json.dumps(decision).encode("utf-8")
+    (r0 / "d" / "decision.json").write_bytes(decision_bytes)
+    d_status = {
+        "artifacts": {
+            "h_heads.csv": h_heads_sha,
+            "decision.json": _sha(decision_bytes),
+        }
+    }
+    (r0 / "d" / "status.json").write_text(json.dumps(d_status), encoding="utf-8")
     (r0 / "supplement" / "behavior").mkdir(parents=True, exist_ok=True)
     with (r0 / "supplement" / "behavior" / "states.csv").open(
         "w", newline="", encoding="utf-8"
@@ -487,6 +556,12 @@ class EvaluateEndToEndTests(unittest.TestCase):
             self.assertEqual(summary["behavior"]["pair_summary"]["D"]["both_obey_new_count"], 0)
             self.assertEqual(summary["c_cases"]["n_cases"], 2)
             self.assertFalse(summary["c_cases"]["semantic_effect_estimate"]["estimated"])
+            self.assertEqual(summary["schema_version"], "r1-1b-eval-v2")
+            self.assertRegex(summary["eval_source_sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(
+                set(summary["r0_scorer_hashes"]),
+                {"noa_r0/score.py", "noa_r0/supplement.py"},
+            )
             self.assertEqual(summary["head_mapping"]["groups"], 16)
             self.assertEqual(summary["head_mapping"]["rank"], 32)
             self.assertEqual(summary["head_mapping"]["repeat"], 2)
@@ -510,6 +585,23 @@ class EvaluateEndToEndTests(unittest.TestCase):
                 self.assertEqual(ov["denominator"], 39)
                 self.assertIn([12, 6], ov["heads"])
                 self.assertIn([24, 1], ov["heads"])
+            self.assertEqual(cmp["d0_union_all"]["size"], 3)
+            self.assertEqual(cmp["d0_strict_high_rank"]["size"], 2)
+            self.assertEqual(cmp["d0_strict_and_behavior"]["size"], 2)
+            for block in (
+                cmp["d0_union_all"],
+                cmp["d0_strict_high_rank"],
+                cmp["d0_strict_and_behavior"],
+            ):
+                self.assertEqual(block["r1_union_overlap"]["count"], 2)
+                self.assertEqual(block["r1_high_persistence_overlap"]["count"], 2)
+                self.assertEqual(block["r1_all_conditions_overlap"]["count"], 2)
+            manifest = json.loads((out_dir / "eval_manifest.json").read_text())
+            for obj in (status, summary, manifest):
+                self.assertEqual(obj["schema_version"], "r1-1b-eval-v2")
+                self.assertEqual(obj["eval_source_sha256"], summary["eval_source_sha256"])
+                self.assertEqual(obj["r0_scorer_hashes"], summary["r0_scorer_hashes"])
+            self.assertFalse(manifest["live_verify"]["used_r1lab_bin"])
             self.assertIn("unmapped_raw_reference", cmp)
             with (out_dir / "state_heads.csv").open(newline="", encoding="utf-8") as f:
                 reader = csv.DictReader(f)
@@ -551,6 +643,73 @@ class EvaluateEndToEndTests(unittest.TestCase):
             self.assertIn("高持久头", report_text)
             self.assertIn("不推断具体指标列", report_text)
             self.assertIn("RETRACT\\|tests", report_text)
+            self.assertIn("eval_source_sha256", report_text)
+            self.assertIn("r1lab verify", report_text)
+            self.assertIn("d0_union_all", report_text)
+            self.assertIn("d0_strict_high_rank", report_text)
+            self.assertIn("完整答案错误率双通道效应", report_text)
+            self.assertIn("仅作描述，不推断机制", report_text)
+            self.assertIn("schema_version", report_text)
+
+    def test_out_path_protection_and_tamper_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "base"
+            base.mkdir()
+            run_root, r0, _raw = _build_fixture(base)
+            for bad in (run_root / "selfcheck-f16" / "sub", r0 / "sub"):
+                with self.assertRaises(EvalInvalidError):
+                    evaluate._validate_out_path(run_root, r0, bad)
+
+            def tamper_groups(rr: Path, r0p: Path) -> None:
+                p = rr / "run-behavior" / "groups.jsonl"
+                text = p.read_text(encoding="utf-8")
+                self.assertIn("Red", text)
+                p.write_text(text.replace("Red", "红", 1), encoding="utf-8")
+
+            def tamper_paired(rr: Path, r0p: Path) -> None:
+                p = rr / "run-matrix" / "paired.csv"
+                with p.open(newline="", encoding="utf-8") as f:
+                    reader = csv.DictReader(f)
+                    fields = list(reader.fieldnames or [])
+                    rows = list(reader)
+                rows[0]["kl_D_to_add"] = "79"
+                with p.open("w", newline="", encoding="utf-8") as f:
+                    w = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
+                    w.writeheader()
+                    w.writerows(rows)
+
+            def tamper_verify(rr: Path, r0p: Path) -> None:
+                shutil.copyfile(rr / "verify-run-c.json", rr / "verify-run-behavior.json")
+
+            def tamper_manifest_model(rr: Path, r0p: Path) -> None:
+                p = rr / "run-matrix" / "manifest.json"
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                obj["model"]["sha256"] = "f" * 64
+                p.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+            def tamper_plan_model(rr: Path, r0p: Path) -> None:
+                p = rr / "r1-1b-frozen-plan.json"
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                obj["model"]["sha256"] = "e" * 64
+                data = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                p.write_bytes(data)
+                (rr / "r1-1b-frozen-plan.sha256").write_text(
+                    f"{_sha(data)}  {p}\n", encoding="utf-8"
+                )
+
+            for idx, mutate in enumerate((
+                tamper_groups, tamper_paired, tamper_verify,
+                tamper_manifest_model, tamper_plan_model,
+            )):
+                case_base = Path(td) / f"case{idx}"
+                shutil.copytree(base, case_base)
+                rr = case_base / "20261216T201223Z"
+                r0p = case_base / "r0"
+                mutate(rr, r0p)
+                with self.assertRaises(EvalInvalidError, msg=mutate.__name__):
+                    evaluate.run_evaluation(
+                        rr, r0p, case_base / "out", bootstrap_reps=5, seed=42
+                    )
 
 
 if __name__ == "__main__":
