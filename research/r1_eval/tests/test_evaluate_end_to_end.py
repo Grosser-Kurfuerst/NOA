@@ -697,19 +697,22 @@ class EvaluateEndToEndTests(unittest.TestCase):
                     f"{_sha(data)}  {p}\n", encoding="utf-8"
                 )
 
-            for idx, mutate in enumerate((
-                tamper_groups, tamper_paired, tamper_verify,
-                tamper_manifest_model, tamper_plan_model,
+            for idx, (mutate, needle) in enumerate((
+                (tamper_groups, "manifest.artifact_sha256 不匹配：groups.jsonl"),
+                (tamper_paired, "manifest.artifact_sha256 不匹配：paired.csv"),
+                (tamper_verify, "verify.recomputed case_id 集合与当前批次不一致"),
+                (tamper_manifest_model, "manifest model.sha256 与冻结 4B 权重 SHA-256 不一致"),
+                (tamper_plan_model, "frozen plan model.sha256 与冻结 4B 权重 SHA-256 不一致"),
             )):
                 case_base = Path(td) / f"case{idx}"
-                shutil.copytree(base, case_base)
-                rr = case_base / "20261216T201223Z"
-                r0p = case_base / "r0"
+                case_base.mkdir()
+                rr, r0p, _raw2 = _build_fixture(case_base)
                 mutate(rr, r0p)
-                with self.assertRaises(EvalInvalidError, msg=mutate.__name__):
+                with self.assertRaises(EvalInvalidError, msg=mutate.__name__) as ctx:
                     evaluate.run_evaluation(
                         rr, r0p, case_base / "out", bootstrap_reps=5, seed=42
                     )
+                self.assertIn(needle, str(ctx.exception), msg=mutate.__name__)
 
 
 if __name__ == "__main__":
