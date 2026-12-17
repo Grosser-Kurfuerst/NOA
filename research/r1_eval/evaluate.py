@@ -263,8 +263,18 @@ def _write_outputs(
     baseline_data: Mapping[str, Any],
     dataset: Mapping[str, Any],
     context: Mapping[str, Any],
+    require_live_verify: bool,
 ) -> Dict[str, Any]:
     _validate_out_path(dataset["run_root"], dataset["r0_root"], out_dir)
+    if require_live_verify:
+        live = context.get("live_verify") or {}
+        expected_batches = {b["name"] for b in dataset["batches"]}
+        live_batches = live.get("batches") or {}
+        if not live.get("used_r1lab_bin") or set(live_batches) != expected_batches:
+            raise EvalInvalidError("现场 verify 未完成或未覆盖全部批次，拒绝发布 pass")
+        for name, info in live_batches.items():
+            if info.get("status") != "pass" or info.get("mismatches") != 0:
+                raise EvalInvalidError(f"现场 verify {name} 未通过，拒绝发布 pass")
     parent = out_dir.parent
     staging = Path(tempfile.mkdtemp(prefix=out_dir.name + ".tmp-", dir=str(parent)))
     try:
@@ -423,7 +433,7 @@ def _run_live_verify(
     }
 
 
-def run_evaluation(
+def _run_evaluation(
     run_root: Path,
     r0_root: Path,
     out_dir: Path,
@@ -432,6 +442,7 @@ def run_evaluation(
     seed: int = 42,
     r1lab_bin: Optional[Path] = None,
     model: Optional[Path] = None,
+    require_live_verify: bool,
 ) -> Dict[str, Any]:
     started = _now_pair()
     run_root = Path(run_root)
@@ -441,8 +452,11 @@ def run_evaluation(
         raise EvalInvalidError(f"bootstrap_reps 必须为正整数：{bootstrap_reps!r}")
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise EvalInvalidError(f"seed 必须为整数：{seed!r}")
-    if (r1lab_bin is None) != (model is None):
-        raise EvalInvalidError("--r1lab-bin 与 --model 必须同时提供")
+    if require_live_verify:
+        if r1lab_bin is None or model is None:
+            raise EvalInvalidError("正式评估必须提供 --r1lab-bin 与 --model")
+    elif r1lab_bin is not None or model is not None:
+        raise EvalInvalidError("离线测试模式不得提供 --r1lab-bin 或 --model")
     if r1lab_bin is not None:
         r1lab_bin = Path(r1lab_bin)
         model = Path(model)
@@ -462,11 +476,13 @@ def run_evaluation(
     # Frozen R0 scorer self-check must run before any scoring.
     scoring_selfcheck = scoring.run_r0_scoring_selfcheck()
     dataset = _load_dataset(run_root, r0_root)
-    # All verification gates must pass before loading/computing scores.
+    # All frozen batch gates must pass before live verify or scoring.
     for batch in dataset["batches"]:
         validation.validate_batch_gate(batch["status"], batch["verify"], batch["name"])
-    if r1lab_bin is not None:
-        live_verify = _run_live_verify(dataset, r1lab_bin, model, dataset["plan"])
+    if require_live_verify:
+        live_verify = _run_live_verify(
+            dataset, Path(r1lab_bin), Path(model), dataset["plan"]
+        )
     else:
         live_verify = {
             "used_r1lab_bin": False,
@@ -474,13 +490,6 @@ def run_evaluation(
             "checks_by_batch": {},
             "batches": {},
         }
-
-    # Frozen R0 scorer self-check must run before any scoring.
-    scoring_selfcheck = scoring.run_r0_scoring_selfcheck()
-    dataset = _load_dataset(run_root, r0_root)
-    # All verification gates must pass before loading/computing scores.
-    for batch in dataset["batches"]:
-        validation.validate_batch_gate(batch["status"], batch["verify"], batch["name"])
 
     r0_head_sets = summary.load_r0_head_sets(r0_root)
     baseline_data = baseline.load_r0_baseline(r0_root, list(EXPECTED_CASE_IDS))
@@ -541,4 +550,39 @@ def run_evaluation(
         baseline_data=baseline_data,
         dataset=dataset,
         context=context,
+        require_live_verify=require_live_verify,
+    )
+
+
+def run_evaluation(
+    run_root: Path,
+    r0_root: Path,
+    out_dir: Path,
+    *,
+    bootstrap_reps: int = 10000,
+    seed: int = 42,
+    r1lab_bin: Optional[Path] = None,
+    model: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Formal evaluation; requires live r1lab verify and never publishes pass without it."""
+    return _run_evaluation(
+        run_root, r0_root, out_dir,
+        bootstrap_reps=bootstrap_reps, seed=seed,
+        r1lab_bin=r1lab_bin, model=model, require_live_verify=True,
+    )
+
+
+def _run_offline_evaluation_for_tests(
+    run_root: Path,
+    r0_root: Path,
+    out_dir: Path,
+    *,
+    bootstrap_reps: int = 10000,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Private offline test seam; not exposed by CLI and never used for formal runs."""
+    return _run_evaluation(
+        run_root, r0_root, out_dir,
+        bootstrap_reps=bootstrap_reps, seed=seed,
+        r1lab_bin=None, model=None, require_live_verify=False,
     )

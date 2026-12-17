@@ -22,8 +22,8 @@ def main(argv=None) -> int:
     parser.add_argument("--out", required=True, type=Path, help="独立新输出目录（不得已存在）")
     parser.add_argument("--bootstrap-reps", type=int, default=10000, help="任务聚类 bootstrap 次数")
     parser.add_argument("--seed", type=int, default=42, help="bootstrap 随机种子")
-    parser.add_argument("--r1lab-bin", type=Path, default=None, help="可选：r1lab 可执行文件，用于现场复验 5 批")
-    parser.add_argument("--model", type=Path, default=None, help="可选：与 --r1lab-bin 配套的 4B 模型路径")
+    parser.add_argument("--r1lab-bin", required=True, type=Path, help="r1lab 可执行文件（正式评估必填，用于现场复验 5 批）")
+    parser.add_argument("--model", required=True, type=Path, help="与 --r1lab-bin 配套的 4B 模型路径（正式评估必填）")
     args = parser.parse_args(argv)
     try:
         result = evaluate.run_evaluation(
