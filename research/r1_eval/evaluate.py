@@ -9,14 +9,15 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from . import __version__, baseline, report, scoring, summary, validation
-from .constants import BATCH_SPECS, EXPECTED_CASE_IDS, EXPECTED_COUNTS
+from .constants import BATCH_SPECS, EXPECTED_CASE_IDS, EXPECTED_COUNTS, THRESHOLDS_REL
 from .errors import (
     EvalBlockedError,
     EvalInvalidError,
@@ -112,7 +113,7 @@ def _write_jsonl_file(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 def _validate_out_path(
-    run_root: Path, out_dir: Path
+    run_root: Path, r0_root: Path, out_dir: Path
 ) -> None:
     validation.reject_holdout_path(out_dir, "out")
     if out_dir.exists() or out_dir.is_symlink():
@@ -122,14 +123,34 @@ def _validate_out_path(
         raise EvalBlockedError(f"输出目录父目录不存在：{parent}")
     out_real = Path(os.path.realpath(out_dir))
     run_real = Path(os.path.realpath(run_root))
+    r0_real = Path(os.path.realpath(r0_root))
     if out_real == run_real:
         raise EvalInvalidError("输出目录不得等于 RUN_ROOT")
-    for batch in BATCH_SPECS:
-        batch_real = Path(os.path.realpath(run_root / str(batch["name"])))
-        if out_real == batch_real or batch_real in out_real.parents:
-            raise EvalInvalidError(
-                f"输出目录不得位于原始批次产物目录内：{batch['name']}"
-            )
+    if out_real == r0_real or r0_real in out_real.parents:
+        raise EvalInvalidError("输出目录不得位于 R0 运行目录内")
+    if run_real in out_real.parents and out_real.parent != run_real:
+        raise EvalInvalidError(
+            "输出目录若位于 RUN_ROOT 内，只能是 RUN_ROOT 的直接子目录"
+        )
+
+
+def _eval_source_sha256() -> str:
+    root = Path(__file__).resolve().parent
+    entries: List[tuple] = []
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root)
+        if any(part in ("__pycache__", ".git") for part in rel.parts):
+            continue
+        if p.suffix in (".pyc", ".pyo", ".log", ".tmp"):
+            continue
+        entries.append((rel.as_posix(), p))
+    entries.sort(key=lambda item: item[0])
+    manifest = "".join(
+        f"{validation.sha256_file(p, rel)}  {rel}\n" for rel, p in entries
+    )
+    return hashlib.sha256(manifest.encode("utf-8")).hexdigest()
 
 
 def _load_dataset(run_root: Path, r0_root: Path) -> Dict[str, Any]:
@@ -189,6 +210,8 @@ def _build_summary_metrics(
         "schema_version": __version__,
         "run_id": plan["run_id"],
         "source_sha256": plan["source_sha256"],
+        "eval_source_sha256": _eval_source_sha256(),
+        "r0_scorer_hashes": scoring.r0_scorer_hashes(),
         "yuuka_commit": plan["yuuka_commit"],
         "parameters": {
             "kv_format": plan["kv_format"],
@@ -241,7 +264,7 @@ def _write_outputs(
     dataset: Mapping[str, Any],
     context: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    _validate_out_path(dataset["run_root"], out_dir)
+    _validate_out_path(dataset["run_root"], dataset["r0_root"], out_dir)
     parent = out_dir.parent
     staging = Path(tempfile.mkdtemp(prefix=out_dir.name + ".tmp-", dir=str(parent)))
     try:
@@ -284,11 +307,14 @@ def _write_outputs(
             "schema_version": __version__,
             "run_id": summary_metrics["run_id"],
             "source_sha256": summary_metrics["source_sha256"],
+            "eval_source_sha256": summary_metrics["eval_source_sha256"],
+            "r0_scorer_hashes": summary_metrics["r0_scorer_hashes"],
             "yuuka_commit": summary_metrics["yuuka_commit"],
             "parameters": summary_metrics["parameters"],
             "r0_scoring_selfcheck": summary_metrics["r0_scoring_selfcheck"],
             "denominators": summary_metrics["denominators"],
             "batch_gates": context["batch_gates"],
+            "live_verify": context.get("live_verify"),
             "input_hashes": context["input_hashes"],
             "started_utc": context["started"]["utc"],
             "started_cst": context["started"]["cst"],
@@ -317,6 +343,9 @@ def _write_outputs(
             "pending_independent_acceptance": True,
             "failures": [],
             "run_id": summary_metrics["run_id"],
+            "source_sha256": summary_metrics["source_sha256"],
+            "eval_source_sha256": summary_metrics["eval_source_sha256"],
+            "r0_scorer_hashes": summary_metrics["r0_scorer_hashes"],
             "artifacts": files,
             "started_utc": context["started"]["utc"],
             "started_cst": context["started"]["cst"],
@@ -338,6 +367,62 @@ def _write_outputs(
         raise
 
 
+def _run_live_verify(
+    dataset: Mapping[str, Any],
+    r1lab_bin: Path,
+    model: Path,
+    plan: Mapping[str, Any],
+) -> Dict[str, Any]:
+    run_root = Path(dataset["run_root"])
+    r1lab_sha = validation.sha256_file(r1lab_bin, "r1lab")
+    checks_by_batch: Dict[str, int] = {}
+    batches: Dict[str, Any] = {}
+    with tempfile.TemporaryDirectory(prefix="r1-eval-live-verify-") as td:
+        for batch in dataset["batches"]:
+            name = str(batch["name"])
+            result_path = Path(td) / f"verify-{name}.json"
+            cmd = [
+                str(r1lab_bin), "verify",
+                "--out", str(batch["batch_dir"]),
+                "--model", str(model),
+                "--thresholds", str(run_root / THRESHOLDS_REL),
+                "--replay-case-count", "0",
+                "--result-out", str(result_path),
+            ]
+            env = os.environ.copy()
+            env["NOA_R1_SOURCE_SHA256"] = plan["source_sha256"]
+            try:
+                proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
+            except OSError as exc:
+                raise EvalInvalidError(f"无法执行 r1lab verify：{exc}") from exc
+            if proc.returncode != 0:
+                raise EvalInvalidError(
+                    f"r1lab verify {name} 失败 rc={proc.returncode}: {proc.stderr[-400:]}"
+                )
+            obj = validation.read_json(result_path, f"live verify {name}")
+            validation.validate_batch_gate(
+                {"status": obj.get("status"), "failures": []}, obj, f"live {name}"
+            )
+            validation.validate_verify_recomputed(
+                obj, batch["paired"], batch["case_ids"], name,
+                require_replay_consistency=False,
+            )
+            checks = obj["checks"]
+            checks_by_batch[name] = len(checks)
+            batches[name] = {
+                "status": obj.get("status"),
+                "checks": len(checks),
+                "mismatches": len(obj.get("mismatches") or []),
+                "recomputed_cases": len(obj["recomputed"]),
+            }
+    return {
+        "used_r1lab_bin": True,
+        "r1lab_sha256": r1lab_sha,
+        "checks_by_batch": checks_by_batch,
+        "batches": batches,
+    }
+
+
 def run_evaluation(
     run_root: Path,
     r0_root: Path,
@@ -345,6 +430,8 @@ def run_evaluation(
     *,
     bootstrap_reps: int = 10000,
     seed: int = 42,
+    r1lab_bin: Optional[Path] = None,
+    model: Optional[Path] = None,
 ) -> Dict[str, Any]:
     started = _now_pair()
     run_root = Path(run_root)
@@ -354,10 +441,39 @@ def run_evaluation(
         raise EvalInvalidError(f"bootstrap_reps 必须为正整数：{bootstrap_reps!r}")
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise EvalInvalidError(f"seed 必须为整数：{seed!r}")
+    if (r1lab_bin is None) != (model is None):
+        raise EvalInvalidError("--r1lab-bin 与 --model 必须同时提供")
+    if r1lab_bin is not None:
+        r1lab_bin = Path(r1lab_bin)
+        model = Path(model)
+        validation.reject_holdout_path(r1lab_bin, "r1lab_bin")
+        validation.reject_holdout_path(model, "model")
+        if not r1lab_bin.is_file():
+            raise EvalInvalidError(f"--r1lab-bin 不存在或不是文件：{r1lab_bin}")
+        if not model.is_file():
+            raise EvalInvalidError(f"--model 不存在或不是文件：{model}")
+        r1lab_bin = r1lab_bin.resolve()
+        model = model.resolve()
     validation.reject_holdout_path(run_root, "run_root")
     validation.reject_holdout_path(r0_root, "r0_run_root")
     validation.reject_holdout_path(out_dir, "out")
-    _validate_out_path(run_root, out_dir)
+    _validate_out_path(run_root, r0_root, out_dir)
+
+    # Frozen R0 scorer self-check must run before any scoring.
+    scoring_selfcheck = scoring.run_r0_scoring_selfcheck()
+    dataset = _load_dataset(run_root, r0_root)
+    # All verification gates must pass before loading/computing scores.
+    for batch in dataset["batches"]:
+        validation.validate_batch_gate(batch["status"], batch["verify"], batch["name"])
+    if r1lab_bin is not None:
+        live_verify = _run_live_verify(dataset, r1lab_bin, model, dataset["plan"])
+    else:
+        live_verify = {
+            "used_r1lab_bin": False,
+            "r1lab_sha256": None,
+            "checks_by_batch": {},
+            "batches": {},
+        }
 
     # Frozen R0 scorer self-check must run before any scoring.
     scoring_selfcheck = scoring.run_r0_scoring_selfcheck()
@@ -416,6 +532,7 @@ def run_evaluation(
             for b in dataset["batches"]
         ],
         "input_hashes": input_hashes,
+        "live_verify": live_verify,
     }
     return _write_outputs(
         out_dir,

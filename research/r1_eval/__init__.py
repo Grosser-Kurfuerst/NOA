@@ -3,4 +3,4 @@
 from __future__ import annotations
 
 __all__ = ["__version__"]
-__version__ = "r1-1b-eval-v1"
+__version__ = "r1-1b-eval-v2"

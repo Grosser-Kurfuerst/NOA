@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from noa_r0 import score as r0_score
@@ -13,6 +15,17 @@ from .errors import EvalInvalidError
 
 GROUPS = ("A", "B", "C", "D")
 NA = "NA"
+
+
+def r0_scorer_hashes() -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for label, module in (
+        ("noa_r0/score.py", r0_score),
+        ("noa_r0/supplement.py", r0_supplement),
+    ):
+        path = Path(module.__file__).resolve()
+        out[label] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return out
 
 
 def _canonical_json(value: Any) -> str:

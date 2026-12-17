@@ -23,12 +23,19 @@ from .constants import (
     EXPECTED_KV_FORMAT,
     EXPECTED_KIND_COUNTS,
     EXPECTED_MAX_NEW_TOKENS,
+    EXPECTED_MODEL_SHA256,
     EXPECTED_SEED,
     EXPECTED_TOTAL_BUDGET_SECONDS,
     EXPECTED_YUUKA_COMMIT,
     GDN_HEADS_PER_CASE,
     GDN_HEADS_PER_LAYER,
+    PLAN_SHA256_FILE,
     RECURRENT_LAYERS,
+    SELFCHECK_STATUS_REL,
+    SOURCE_MANIFEST_FILE,
+    THRESHOLDS_REL,
+    VERIFY_RECOMPUTED_ATOL,
+    VERIFY_RECOMPUTED_FIELDS,
 )
 from .errors import EvalBlockedError, EvalInvalidError
 
@@ -206,6 +213,20 @@ def expected_mode(raw: Mapping[str, Any]) -> str:
     return "probe"
 
 
+def _validate_plan_sha_file(run_root: Path, plan_path: Path) -> None:
+    sha_path = run_root / PLAN_SHA256_FILE
+    if not sha_path.exists():
+        return
+    _require(sha_path.is_file(), f"{PLAN_SHA256_FILE} 不是常规文件")
+    lines = read_text_lines(sha_path, PLAN_SHA256_FILE)
+    _require(len(lines) == 1, f"{PLAN_SHA256_FILE} 必须为单行")
+    parts = lines[0].split()
+    _require(bool(parts) and bool(SHA256_RE.fullmatch(parts[0])),
+             f"{PLAN_SHA256_FILE} 格式非法")
+    actual = sha256_file(plan_path, "frozen plan")
+    _require(parts[0] == actual, f"{PLAN_SHA256_FILE} 与 frozen plan 实际 SHA-256 不一致")
+
+
 def load_frozen_plan(run_root: Path) -> Dict[str, Any]:
     run_root = Path(run_root)
     reject_holdout_path(run_root, "run_root")
@@ -216,6 +237,7 @@ def load_frozen_plan(run_root: Path) -> Dict[str, Any]:
     reject_holdout_path(plan_path, "frozen_plan")
     plan = read_json(plan_path, "r1-1b-frozen-plan.json")
     _require(isinstance(plan, dict), "frozen plan 必须是 JSON 对象")
+    _validate_plan_sha_file(run_root, plan_path)
     _require(plan.get("run_id") == run_root.name, "frozen plan run_id 与目录名不一致")
     source_sha = plan.get("source_sha256")
     _require(isinstance(source_sha, str) and bool(SHA256_RE.fullmatch(source_sha)),
@@ -258,6 +280,16 @@ def load_frozen_plan(run_root: Path) -> Dict[str, Any]:
         _require(rel not in seen, f"frozen plan source 重复：{rel}")
         seen[str(rel)] = digest
     _require(set(seen) == set(ALLOWED_SOURCE_RELS), "frozen plan sources 未覆盖五个允许文件")
+    model = plan.get("model")
+    _require(isinstance(model, dict), "frozen plan model 缺失")
+    _require(model.get("sha256") == EXPECTED_MODEL_SHA256,
+             "frozen plan model.sha256 与冻结 4B 权重 SHA-256 不一致")
+    source_manifest_path = _resolve_contained_file(
+        run_root, SOURCE_MANIFEST_FILE, SOURCE_MANIFEST_FILE
+    )
+    source_manifest_sha = sha256_file(source_manifest_path, SOURCE_MANIFEST_FILE)
+    _require(source_manifest_sha == source_sha,
+             "frozen plan source_sha256 与 source-sha256.txt SHA-256 不一致")
     plan["_source_sha_map"] = seen
     return plan
 
@@ -374,6 +406,118 @@ def validate_manifest(manifest: Any, plan: Mapping[str, Any], batch: Mapping[str
     _require(isinstance(model, dict), f"{name}: manifest.model 缺失")
     _require(isinstance(model.get("sha256"), str) and bool(SHA256_RE.fullmatch(model["sha256"])),
              f"{name}: manifest model.sha256 非法")
+    _require(model.get("sha256") == EXPECTED_MODEL_SHA256,
+             f"{name}: manifest model.sha256 与冻结 4B 权重 SHA-256 不一致")
+
+
+def _validate_thresholds_binding(
+    run_root: Path,
+    manifest: Mapping[str, Any],
+    plan: Mapping[str, Any],
+    batch_name: str,
+) -> None:
+    thresholds = manifest.get("thresholds")
+    _require(isinstance(thresholds, dict), f"{batch_name}: manifest.thresholds 不是对象")
+    raw_path = thresholds.get("path")
+    got_sha = thresholds.get("sha256")
+    _require(isinstance(raw_path, str) and raw_path,
+             f"{batch_name}: manifest.thresholds.path 非法")
+    _require(isinstance(got_sha, str) and bool(SHA256_RE.fullmatch(got_sha)),
+             f"{batch_name}: manifest.thresholds.sha256 非法")
+    run_real = Path(os.path.realpath(run_root))
+    expected_real = Path(os.path.realpath(run_root / THRESHOLDS_REL))
+    raw_path_obj = Path(raw_path)
+    candidate = raw_path_obj if raw_path_obj.is_absolute() else (run_root / raw_path_obj)
+    candidate_real = Path(os.path.realpath(candidate))
+    _require(
+        candidate_real == expected_real and run_real in expected_real.parents,
+        f"{batch_name}: manifest.thresholds.path 必须指向本轮 RUN_ROOT/{THRESHOLDS_REL}",
+    )
+    th_path = _resolve_contained_file(run_root, THRESHOLDS_REL, "thresholds")
+    _require(sha256_file(th_path, "thresholds") == got_sha,
+             f"{batch_name}: thresholds sha256 与实际文件不一致")
+    th_obj = read_json(th_path, "thresholds")
+    _require(isinstance(th_obj, dict), "thresholds 不是对象")
+    _require(th_obj.get("noa_source_sha256") == plan["source_sha256"],
+             "thresholds.noa_source_sha256 与 frozen plan 不一致")
+    _require(th_obj.get("model_sha256") == EXPECTED_MODEL_SHA256,
+             "thresholds.model_sha256 与冻结 4B 权重 SHA-256 不一致")
+    sc_path = _resolve_contained_file(run_root, SELFCHECK_STATUS_REL, "selfcheck status")
+    sc_obj = read_json(sc_path, "selfcheck status")
+    _require(isinstance(sc_obj, dict), "selfcheck status 不是对象")
+    _require(sc_obj.get("status") == "pass" and sc_obj.get("failures") == [],
+             f"selfcheck-f16 未通过或 failures 非空：status={sc_obj.get('status')!r}")
+
+
+def _validate_batch_hash_chain(
+    batch_dir: Path,
+    manifest: Mapping[str, Any],
+    status_obj: Mapping[str, Any],
+    batch_name: str,
+) -> None:
+    actual: Dict[str, str] = {}
+    for p in sorted(batch_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(batch_dir).as_posix()
+        if rel in ("manifest.json", "status.json"):
+            continue
+        reject_holdout_path(rel, f"{batch_name}: artifact")
+        actual[rel] = sha256_file(p, f"{batch_name}:{rel}")
+    declared = manifest.get("artifact_sha256")
+    _require(isinstance(declared, dict), f"{batch_name}: manifest.artifact_sha256 缺失")
+    _require(set(declared) == set(actual),
+             f"{batch_name}: manifest.artifact_sha256 文件集合与实际不一致")
+    for rel, digest in actual.items():
+        _require(declared.get(rel) == digest,
+                 f"{batch_name}: manifest.artifact_sha256 不匹配：{rel}")
+    status_art = status_obj.get("artifacts")
+    _require(isinstance(status_art, dict), f"{batch_name}: status.artifacts 缺失")
+    expected_status = dict(actual)
+    expected_status["manifest.json"] = sha256_file(
+        batch_dir / "manifest.json", f"{batch_name}:manifest.json"
+    )
+    _require(set(status_art) == set(expected_status),
+             f"{batch_name}: status.artifacts 文件集合与实际不一致")
+    for rel, digest in expected_status.items():
+        _require(status_art.get(rel) == digest,
+                 f"{batch_name}: status.artifacts 不匹配：{rel}")
+
+
+def validate_verify_recomputed(
+    verify_obj: Mapping[str, Any],
+    paired_rows: Sequence[Mapping[str, Any]],
+    case_ids: Sequence[str],
+    batch_name: str,
+    *,
+    require_replay_consistency: bool = True,
+) -> None:
+    recomputed = verify_obj.get("recomputed")
+    _require(isinstance(recomputed, dict) and bool(recomputed),
+             f"{batch_name}: verify.recomputed 缺失或为空")
+    _require(set(recomputed) == set(case_ids),
+             f"{batch_name}: verify.recomputed case_id 集合与当前批次不一致")
+    by_id = {str(r["case_id"]): r for r in paired_rows}
+    for cid in case_ids:
+        entry = recomputed.get(cid)
+        _require(isinstance(entry, dict),
+                 f"{batch_name}: verify.recomputed[{cid}] 不是对象")
+        row = by_id.get(str(cid))
+        _require(isinstance(row, dict), f"{batch_name}: verify 未知 case_id：{cid}")
+        for field in VERIFY_RECOMPUTED_FIELDS:
+            _require(field in entry and field in row,
+                     f"{batch_name}: verify.recomputed[{cid}] 缺少 {field}")
+            got = _finite_number(entry[field], f"{batch_name}:{cid}.{field}")
+            want = _finite_number(row[field], f"{batch_name}:paired.{cid}.{field}")
+            _require(abs(got - want) <= VERIFY_RECOMPUTED_ATOL,
+                     f"{batch_name}: verify.recomputed[{cid}].{field} 与 paired.csv 不一致")
+        neg = entry.get("negative_clamps")
+        _require(_is_int(neg) and neg == row["negative_clamps"],
+                 f"{batch_name}: verify.recomputed[{cid}].negative_clamps 不一致")
+    if require_replay_consistency and batch_name == "run-distance":
+        checks = verify_obj.get("checks") or {}
+        _require(checks.get("replay_consistency") is True,
+                 f"{batch_name}: verify.checks.replay_consistency 未通过")
 
 
 def _validate_cases_output(
@@ -749,6 +893,8 @@ def load_batch_status_verify(
     gate = validate_batch_gate(status_obj, verify_obj, name)
     manifest = read_json(batch_dir / "manifest.json", f"{name}:manifest.json")
     validate_manifest(manifest, plan, batch)
+    _validate_thresholds_binding(Path(run_root), manifest, plan, name)
+    _validate_batch_hash_chain(batch_dir, manifest, status_obj, name)
     return {
         "batch_dir": batch_dir,
         "status": status_obj,
@@ -777,6 +923,9 @@ def load_batch_artifacts(
     group_summary = validate_groups(group_rows, raw_info["rows"], case_ids, manifest)
     paired_cols, paired_raw = read_csv_rows(batch_dir / "paired.csv", f"{name}:paired.csv")
     paired_parsed = validate_paired(paired_raw, raw_info["rows"], case_ids)
+    validate_verify_recomputed(
+        loaded["verify"], paired_parsed, case_ids, name
+    )
     for row in paired_parsed:
         row["_source_batch"] = name
         row["_paired_columns"] = paired_cols
@@ -920,6 +1069,8 @@ def load_and_validate_run(run_root: Path, r0_root: Path) -> Dict[str, Any]:
     run_root = Path(run_root)
     r0_root = Path(r0_root)
     plan = load_frozen_plan(run_root)
+    _require((run_root / PLAN_SHA256_FILE).is_file(),
+             f"正式运行缺少 {PLAN_SHA256_FILE}")
     raw_info = load_raw_cases(r0_root, plan)
     batches: List[Dict[str, Any]] = []
     for batch in BATCH_SPECS:

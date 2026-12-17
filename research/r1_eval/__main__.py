@@ -22,6 +22,8 @@ def main(argv=None) -> int:
     parser.add_argument("--out", required=True, type=Path, help="独立新输出目录（不得已存在）")
     parser.add_argument("--bootstrap-reps", type=int, default=10000, help="任务聚类 bootstrap 次数")
     parser.add_argument("--seed", type=int, default=42, help="bootstrap 随机种子")
+    parser.add_argument("--r1lab-bin", type=Path, default=None, help="可选：r1lab 可执行文件，用于现场复验 5 批")
+    parser.add_argument("--model", type=Path, default=None, help="可选：与 --r1lab-bin 配套的 4B 模型路径")
     args = parser.parse_args(argv)
     try:
         result = evaluate.run_evaluation(
@@ -30,6 +32,8 @@ def main(argv=None) -> int:
             args.out,
             bootstrap_reps=args.bootstrap_reps,
             seed=args.seed,
+            r1lab_bin=args.r1lab_bin,
+            model=args.model,
         )
     except EvalOutputExistsError as exc:
         print(f"r1-eval: {exc}", file=sys.stderr)
